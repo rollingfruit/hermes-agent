@@ -1,6 +1,7 @@
 """Tests for BasePlatformAdapter topic-aware session handling."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, ProcessingOutcome, SendResult
 from gateway.session import SessionSource, build_session_key
+from gateway.run import _format_collaboration_response_for_thread
 
 
 class DummyTelegramAdapter(BasePlatformAdapter):
@@ -59,6 +61,27 @@ def _make_event(chat_id: str, thread_id: str, message_id: str = "1") -> MessageE
         ),
         message_id=message_id,
     )
+
+
+def test_format_collaboration_response_converts_structured_json_to_markdown():
+    response = json.dumps(
+        {
+            "agent": "@d00930468_assistant",
+            "role": "测试复现与验收点",
+            "structured_conclusion": {
+                "测试目标": ["验证 Bug 线索识别", "验证负责人提醒"],
+                "验收标准": {"识别": "高置信触发", "闭环": "有状态回流"},
+            },
+        },
+        ensure_ascii=False,
+    )
+
+    formatted = _format_collaboration_response_for_thread(response)
+
+    assert formatted.startswith("### 测试复现与验收点")
+    assert "- 验证 Bug 线索识别" in formatted
+    assert "- **识别**：高置信触发" in formatted
+    assert '"structured_conclusion"' not in formatted
 
 
 class TestBasePlatformTopicSessions:
@@ -144,6 +167,86 @@ class TestBasePlatformTopicSessions:
             ("start", "1"),
             ("complete", "1", ProcessingOutcome.SUCCESS),
         ]
+
+    @pytest.mark.asyncio
+    async def test_process_message_background_suppresses_internal_response(self):
+        adapter = DummyTelegramAdapter()
+
+        async def handler(_event):
+            await asyncio.sleep(0)
+            return "internal artifact only"
+
+        async def hold_typing(_chat_id, interval=2.0, metadata=None):
+            await asyncio.Event().wait()
+
+        adapter.set_message_handler(handler)
+        adapter._keep_typing = hold_typing
+
+        event = _make_event("-1001", "17585")
+        event.metadata = {
+            "thread_id": "17585",
+            "visibility": "internal",
+            "suppress_public_response": True,
+        }
+        await adapter._process_message_background(event, build_session_key(event.source))
+
+        assert adapter.sent == []
+        assert adapter.processing_hooks == [
+            ("start", "1"),
+            ("complete", "1", ProcessingOutcome.SUCCESS),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_process_message_background_marks_collaboration_replied_after_send(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        from gateway.collaboration_task_store import create_collaboration_task, get_collaboration_task
+
+        task = create_collaboration_task(
+            post_id="root-1",
+            channel_id="-1001",
+            thread_id="17585",
+            sender_id="user-1",
+            sender_name="User",
+            message_text="协作任务",
+            mentions=[
+                {
+                    "bot_id": "bot-1",
+                    "username": "agent_1",
+                    "assigned_instruction": "公开回复",
+                    "visibility": "public",
+                }
+            ],
+        )
+        adapter = DummyTelegramAdapter()
+
+        async def handler(_event):
+            await asyncio.sleep(0)
+            return "### 测试结论\n- 已完成"
+
+        async def hold_typing(_chat_id, interval=2.0, metadata=None):
+            await asyncio.Event().wait()
+
+        adapter.set_message_handler(handler)
+        adapter._keep_typing = hold_typing
+
+        event = _make_event("-1001", "17585")
+        event.source.bot_id = "bot-1"
+        event.metadata = {
+            "thread_id": "17585",
+            "bot_id": "bot-1",
+            "bot_username": "agent_1",
+            "agent_task_id": "agent-task-1",
+            "collaboration_task_id": task["task_id"],
+            "visibility": "public",
+            "trigger_kind": "collaboration_dispatch",
+        }
+
+        await adapter._process_message_background(event, build_session_key(event.source))
+
+        assert adapter.sent[0]["content"].startswith("### 测试结论")
+        stored = get_collaboration_task(task["task_id"])
+        assert stored["subtasks"][0]["status"] == "replied"
+        assert stored["subtasks"][0]["current_step"] == "reply delivered"
 
     @pytest.mark.asyncio
     async def test_process_message_background_marks_total_send_failure_unsuccessful(self):

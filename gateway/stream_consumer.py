@@ -467,11 +467,15 @@ class GatewayStreamConsumer:
         text = self._clean_for_display(text)
         if not text.strip():
             return False
+        metadata = dict(self.metadata) if self.metadata else {}
+        props = dict(metadata.get("props") or {})
+        props["hermes_interim"] = "true"
+        metadata["props"] = props
         try:
             result = await self.adapter.send(
                 chat_id=self.chat_id,
                 content=text,
-                metadata=self.metadata,
+                metadata=metadata,
             )
             if result.success:
                 self._already_sent = True

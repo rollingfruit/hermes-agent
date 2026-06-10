@@ -1804,6 +1804,32 @@ class TestRunConversation:
             if roles[i] == "assistant" and roles[i + 1] == "assistant":
                 raise AssertionError("Consecutive assistant messages found in history")
 
+    def test_modelarts_deepseek_v4_pro_reasoning_prefill_succeeds(self, agent):
+        """ModelArts thinking responses with reasoning_content continue to visible text."""
+        self._setup_agent(agent)
+        agent.provider = "modelarts"
+        agent.model = "deepseek-v4-pro"
+        agent.base_url = "https://api.modelarts-maas.com/v2"
+        thinking_resp = _mock_response(
+            content=None,
+            finish_reason="stop",
+            reasoning_content="structured ModelArts reasoning",
+        )
+        answer_resp = _mock_response(
+            content="DeepSeek V4 Pro visible answer.",
+            finish_reason="stop",
+        )
+        agent.client.chat.completions.create.side_effect = [thinking_resp, answer_resp]
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("answer me")
+        assert result["completed"] is True
+        assert result["final_response"] == "DeepSeek V4 Pro visible answer."
+        assert result["api_calls"] == 2
+
     def test_truly_empty_response_retries_3_times_then_empty(self, agent):
         """Truly empty response (no content, no reasoning) retries 3 times then falls through to (empty)."""
         self._setup_agent(agent)

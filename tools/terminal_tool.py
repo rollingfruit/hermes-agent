@@ -581,6 +581,55 @@ def clear_task_env_overrides(task_id: str):
     """
     _task_env_overrides.pop(task_id, None)
 
+
+def reset_task_environment(task_id: str):
+    """Drop the active terminal/file environment for one task without clearing overrides.
+
+    Gateway turns can register a task-specific cwd override after a session has
+    already created a terminal or file environment.  In that case the cached
+    environment keeps the old cwd.  This helper removes only that task's live
+    environment so the next terminal/file/code tool call recreates it with the
+    current override.
+    """
+    task_id = str(task_id or "").strip()
+    if not task_id:
+        return
+
+    env = None
+    with _env_lock:
+        env = _active_environments.pop(task_id, None)
+        _last_activity.pop(task_id, None)
+
+    with _creation_locks_lock:
+        _creation_locks.pop(task_id, None)
+
+    try:
+        from tools.file_tools import clear_file_ops_cache
+
+        clear_file_ops_cache(task_id)
+    except Exception:
+        pass
+
+    if env is None:
+        logger.info("[Workspace] cleared stale tool env task_id=%s active=false", task_id[:12])
+        return
+
+    try:
+        if hasattr(env, "cleanup"):
+            env.cleanup()
+        elif hasattr(env, "stop"):
+            env.stop()
+        elif hasattr(env, "terminate"):
+            env.terminate()
+        logger.info("[Workspace] cleared stale tool env task_id=%s active=true", task_id[:12])
+    except Exception as exc:
+        logger.debug(
+            "[Workspace] error cleaning stale tool env task_id=%s: %s",
+            task_id[:12],
+            exc,
+            exc_info=True,
+        )
+
 # Configuration from environment variables
 
 def _parse_env_var(name: str, default: str, converter=int, type_label: str = "integer"):
@@ -1466,8 +1515,7 @@ def terminal_tool(
             while retry_count <= max_retries:
                 try:
                     execute_kwargs = {"timeout": effective_timeout}
-                    if workdir:
-                        execute_kwargs["cwd"] = workdir
+                    execute_kwargs["cwd"] = workdir or cwd
                     result = env.execute(command, **execute_kwargs)
                 except Exception as e:
                     error_str = str(e).lower()

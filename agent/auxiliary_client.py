@@ -72,6 +72,9 @@ _PROVIDER_ALIASES = {
     "minimax_cn": "minimax-cn",
     "claude": "anthropic",
     "claude-code": "anthropic",
+    "azure": "azure-openai",
+    "modelarts": "custom",
+    "modelarts-maas": "custom",
 }
 
 
@@ -1416,6 +1419,38 @@ def resolve_provider_client(
         final_model = _normalize_resolved_model(model or default, provider)
         return (_to_async_client(client, final_model) if async_mode
                 else (client, final_model))
+
+    # ── Azure OpenAI ─────────────────────────────────────────────────
+    if provider == "azure-openai":
+        try:
+            from hermes_cli.runtime_provider import resolve_runtime_provider
+            runtime = resolve_runtime_provider(
+                requested="azure-openai",
+                explicit_api_key=explicit_api_key,
+                explicit_base_url=explicit_base_url,
+            )
+        except Exception as exc:
+            logger.warning("resolve_provider_client: azure-openai unavailable: %s", exc)
+            return None, None
+
+        endpoint = str(runtime.get("base_url") or "").rstrip("/")
+        api_key = str(runtime.get("api_key") or "").strip()
+        api_version = str(runtime.get("azure_api_version") or "2024-12-01-preview").strip()
+        final_model = _normalize_resolved_model(model or runtime.get("model") or _read_main_model() or "gpt-5.4", provider)
+        if not endpoint or not api_key:
+            logger.warning("resolve_provider_client: azure-openai requested but endpoint/API key is missing")
+            return None, None
+        if async_mode:
+            from openai import AsyncAzureOpenAI
+            return (
+                AsyncAzureOpenAI(api_key=api_key, azure_endpoint=endpoint, api_version=api_version),
+                final_model,
+            )
+        from openai import AzureOpenAI
+        return (
+            AzureOpenAI(api_key=api_key, azure_endpoint=endpoint, api_version=api_version),
+            final_model,
+        )
 
     # ── Custom endpoint (OPENAI_BASE_URL + OPENAI_API_KEY) ───────────
     if provider == "custom":

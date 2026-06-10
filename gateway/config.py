@@ -146,6 +146,7 @@ class PlatformConfig:
     token: Optional[str] = None  # Bot token (Telegram, Discord)
     api_key: Optional[str] = None  # API key if different from token
     home_channel: Optional[HomeChannel] = None
+    accounts: List[Dict[str, Any]] = field(default_factory=list)
     
     # Reply threading mode (Telegram/Slack)
     # - "off": Never thread replies to original message
@@ -162,6 +163,8 @@ class PlatformConfig:
             "extra": self.extra,
             "reply_to_mode": self.reply_to_mode,
         }
+        if self.accounts:
+            result["accounts"] = self.accounts
         if self.token:
             result["token"] = self.token
         if self.api_key:
@@ -181,6 +184,7 @@ class PlatformConfig:
             token=data.get("token"),
             api_key=data.get("api_key"),
             home_channel=home_channel,
+            accounts=list(data.get("accounts") or []),
             reply_to_mode=data.get("reply_to_mode", "first"),
             extra=data.get("extra", {}),
         )
@@ -270,6 +274,9 @@ class GatewayConfig:
                 continue
             # Platforms that use token/api_key auth
             if config.token or config.api_key:
+                connected.append(platform)
+            # Mattermost supports a multi-account mode with per-bot tokens.
+            elif platform == Platform.MATTERMOST and config.accounts:
                 connected.append(platform)
             # WhatsApp uses enabled flag only (bridge handles auth)
             elif platform == Platform.WHATSAPP:
@@ -839,6 +846,24 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
         )
 
     # Mattermost
+    mattermost_accounts_raw = os.getenv("MATTERMOST_ACCOUNTS_JSON")
+    if mattermost_accounts_raw:
+        try:
+            mattermost_accounts = json.loads(mattermost_accounts_raw)
+        except json.JSONDecodeError as exc:
+            logger.warning("Ignoring invalid MATTERMOST_ACCOUNTS_JSON: %s", exc)
+            mattermost_accounts = None
+        if isinstance(mattermost_accounts, list):
+            if Platform.MATTERMOST not in config.platforms:
+                config.platforms[Platform.MATTERMOST] = PlatformConfig()
+            config.platforms[Platform.MATTERMOST].enabled = True
+            config.platforms[Platform.MATTERMOST].accounts = [
+                account for account in mattermost_accounts if isinstance(account, dict)
+            ]
+            mattermost_url = os.getenv("MATTERMOST_URL", "")
+            if mattermost_url:
+                config.platforms[Platform.MATTERMOST].extra["url"] = mattermost_url
+
     mattermost_token = os.getenv("MATTERMOST_TOKEN")
     if mattermost_token:
         mattermost_url = os.getenv("MATTERMOST_URL", "")
@@ -849,6 +874,18 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
         config.platforms[Platform.MATTERMOST].enabled = True
         config.platforms[Platform.MATTERMOST].token = mattermost_token
         config.platforms[Platform.MATTERMOST].extra["url"] = mattermost_url
+        if not config.platforms[Platform.MATTERMOST].accounts:
+            allowed_users = [
+                value.strip()
+                for value in os.getenv("MATTERMOST_ALLOWED_USERS", "").split(",")
+                if value.strip()
+            ]
+            if len(allowed_users) == 1:
+                config.platforms[Platform.MATTERMOST].accounts = [{
+                    "token": mattermost_token,
+                    "allowed_user_id": allowed_users[0],
+                    "url": mattermost_url,
+                }]
     mattermost_home = os.getenv("MATTERMOST_HOME_CHANNEL")
     if mattermost_home and Platform.MATTERMOST in config.platforms:
         config.platforms[Platform.MATTERMOST].home_channel = HomeChannel(

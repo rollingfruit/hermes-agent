@@ -40,9 +40,23 @@ logger = logging.getLogger(__name__)
 # (HERMES_HOME env var changes) are always respected.  The old module-level
 # constant was cached at import time and could go stale if a profile switch
 # happened after the first import.
-def get_memory_dir() -> Path:
-    """Return the profile-scoped memories directory."""
-    return get_hermes_home() / "memories"
+def _safe_namespace(value: str) -> str:
+    value = str(value or "").strip()
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("._-")
+
+
+def get_memory_dir(namespace: str = None) -> Path:
+    """Return the profile-scoped memories directory.
+
+    Gateway multi-account integrations can pass a namespace so each assistant
+    gets its own MEMORY.md and USER.md while still sharing the same Hermes
+    install, model config, tools, and skills.
+    """
+    base = get_hermes_home() / "memories"
+    namespace = _safe_namespace(namespace or os.getenv("HERMES_MEMORY_NAMESPACE", ""))
+    if namespace:
+        return base / "bots" / namespace
+    return base
 
 # Backward-compatible alias — gateway/run.py imports this at runtime inside
 # a function body, so it gets the correct snapshot for that process.  New code
@@ -108,17 +122,23 @@ class MemoryStore:
         Tool responses always reflect this live state.
     """
 
-    def __init__(self, memory_char_limit: int = 2200, user_char_limit: int = 1375):
+    def __init__(
+        self,
+        memory_char_limit: int = 2200,
+        user_char_limit: int = 1375,
+        namespace: str = None,
+    ):
         self.memory_entries: List[str] = []
         self.user_entries: List[str] = []
         self.memory_char_limit = memory_char_limit
         self.user_char_limit = user_char_limit
+        self.namespace = _safe_namespace(namespace or os.getenv("HERMES_MEMORY_NAMESPACE", ""))
         # Frozen snapshot for system prompt -- set once at load_from_disk()
         self._system_prompt_snapshot: Dict[str, str] = {"memory": "", "user": ""}
 
     def load_from_disk(self):
         """Load entries from MEMORY.md and USER.md, capture system prompt snapshot."""
-        mem_dir = get_memory_dir()
+        mem_dir = get_memory_dir(self.namespace)
         mem_dir.mkdir(parents=True, exist_ok=True)
 
         self.memory_entries = self._read_file(mem_dir / "MEMORY.md")
@@ -152,9 +172,8 @@ class MemoryStore:
             fcntl.flock(fd, fcntl.LOCK_UN)
             fd.close()
 
-    @staticmethod
-    def _path_for(target: str) -> Path:
-        mem_dir = get_memory_dir()
+    def _path_for(self, target: str) -> Path:
+        mem_dir = get_memory_dir(self.namespace)
         if target == "user":
             return mem_dir / "USER.md"
         return mem_dir / "MEMORY.md"
@@ -170,7 +189,7 @@ class MemoryStore:
 
     def save_to_disk(self, target: str):
         """Persist entries to the appropriate file. Called after every mutation."""
-        get_memory_dir().mkdir(parents=True, exist_ok=True)
+        get_memory_dir(self.namespace).mkdir(parents=True, exist_ok=True)
         self._write_file(self._path_for(target), self._entries_for(target))
 
     def _entries_for(self, target: str) -> List[str]:
@@ -554,7 +573,6 @@ registry.register(
     check_fn=check_memory_requirements,
     emoji="🧠",
 )
-
 
 
 

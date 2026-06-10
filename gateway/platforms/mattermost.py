@@ -29,12 +29,47 @@ from gateway.platforms.base import (
     MessageType,
     SendResult,
 )
+from gateway.agent_registry import get_agent_policy, get_agent_profile
+from gateway.channel_policy import (
+    get_channel_policy,
+    has_channel_policy,
+    record_drop_notice,
+    record_storm_alert,
+)
+from gateway.agent_task_ledger import make_task_id, upsert_agent_task
+from gateway.collaboration_dispatcher import dispatch_subtasks
+from gateway.collaboration_task_store import create_collaboration_task
+from gateway.channel_manager import decide_no_mention_route, manager_enabled
+from gateway.mention_router import (
+    assigned_instruction_for,
+    infer_route_decision,
+    infer_collaboration_roles,
+    parse_all_mentions,
+    strip_bot_mentions,
+    MentionRoute,
+)
+from gateway.platforms.smart_office_intent import (
+    SMART_OFFICE_PROP,
+    detect_smart_office_intent,
+    fetch_mattermost_context,
+    split_smart_office_envelope,
+)
 
 logger = logging.getLogger(__name__)
+
+_TRIGGER_GATE_LOCK: Optional[asyncio.Lock] = None
+_TRIGGER_GATE_COUNTS: Dict[str, int] = {}
+_TRIGGER_GATE_BOTS: Dict[str, set[str]] = {}
+_TRIGGER_GATE_SEEN_AT: Dict[str, float] = {}
+_TRIGGER_GATE_TTL_SECONDS = 300.0
+_COLLAB_LEADER_LOCK: Optional[asyncio.Lock] = None
+_COLLAB_LEADERS: Dict[str, float] = {}
 
 # Mattermost post size limit (server default is 16383, but 4000 is the
 # practical limit for readable messages — matching OpenClaw's choice).
 MAX_POST_LENGTH = 4000
+
+_MATTERMOST_USERNAME_CHARS = r"A-Za-z0-9_.-"
 
 # Channel type codes returned by the Mattermost API.
 _CHANNEL_TYPE_MAP = {
@@ -44,22 +79,171 @@ _CHANNEL_TYPE_MAP = {
     "O": "channel",
 }
 
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _should_publish_collaboration_summary(channel_policy: dict[str, Any]) -> bool:
+    collaboration = channel_policy.get("collaboration")
+    if isinstance(collaboration, dict) and "publish_final_summary" in collaboration:
+        return _as_bool(collaboration.get("publish_final_summary"))
+    configured = channel_policy.get("auto_collaboration_summary")
+    if configured is not None:
+        return _as_bool(configured)
+    return _as_bool(os.getenv("HERMES_COLLABORATION_AUTO_SUMMARY", ""))
+
+
+def _should_enable_smart_office_for_event(
+    *,
+    message_text: str,
+    route_decision: Any,
+    metadata: dict[str, Any] | None = None,
+) -> bool:
+    if metadata and metadata.get("disable_smart_office"):
+        return False
+    trigger_kind = str(getattr(route_decision, "trigger_kind", "") or "")
+    intent = str(getattr(route_decision, "intent", "") or "")
+    if trigger_kind in {"collaboration_dispatch", "collaboration_finalizer"}:
+        return False
+    if trigger_kind == "no_mention_intent" and intent in {"requirement", "bug", "followup"}:
+        return False
+    return bool(detect_smart_office_intent(message_text))
+
+
+def _mattermost_mention_regex(pattern: str) -> Optional[re.Pattern[str]]:
+    """Return a regex that matches a complete Mattermost mention token."""
+    if not pattern or pattern == "@":
+        return None
+    return re.compile(
+        rf"(?<![{_MATTERMOST_USERNAME_CHARS}]){re.escape(pattern)}(?![{_MATTERMOST_USERNAME_CHARS}])",
+        re.IGNORECASE,
+    )
+
+
+def _contains_mattermost_mention(message_text: str, pattern: str) -> bool:
+    regex = _mattermost_mention_regex(pattern)
+    return bool(regex and regex.search(message_text or ""))
+
+
+def _strip_mattermost_mention(message_text: str, pattern: str) -> str:
+    regex = _mattermost_mention_regex(pattern)
+    if not regex:
+        return message_text
+    return regex.sub("", message_text or "")
+
+
+async def _claim_channel_trigger(
+    *,
+    channel_id: str,
+    post_id: str,
+    bot_id: str,
+    bot_username: str,
+    max_triggers: int,
+) -> bool:
+    """Reserve one Agent trigger slot for a Mattermost post across bot accounts."""
+    global _TRIGGER_GATE_LOCK
+    if max_triggers <= 0:
+        record_storm_alert(
+            channel_id=channel_id,
+            post_id=post_id,
+            bot_id=bot_id,
+            bot_username=bot_username,
+            accepted_count=0,
+            max_triggers=max_triggers,
+        )
+        return False
+    if _TRIGGER_GATE_LOCK is None:
+        _TRIGGER_GATE_LOCK = asyncio.Lock()
+    now = asyncio.get_running_loop().time()
+    key = f"{channel_id}:{post_id}"
+    async with _TRIGGER_GATE_LOCK:
+        stale = [
+            stale_key
+            for stale_key, seen_at in _TRIGGER_GATE_SEEN_AT.items()
+            if now - seen_at > _TRIGGER_GATE_TTL_SECONDS
+        ]
+        for stale_key in stale:
+            _TRIGGER_GATE_COUNTS.pop(stale_key, None)
+            _TRIGGER_GATE_BOTS.pop(stale_key, None)
+            _TRIGGER_GATE_SEEN_AT.pop(stale_key, None)
+
+        claimed_bots = _TRIGGER_GATE_BOTS.setdefault(key, set())
+        if bot_id and bot_id in claimed_bots:
+            _TRIGGER_GATE_SEEN_AT[key] = now
+            return True
+        current = _TRIGGER_GATE_COUNTS.get(key, 0)
+        if current >= max_triggers:
+            record_storm_alert(
+                channel_id=channel_id,
+                post_id=post_id,
+                bot_id=bot_id,
+                bot_username=bot_username,
+                accepted_count=current,
+                max_triggers=max_triggers,
+            )
+            return False
+        _TRIGGER_GATE_COUNTS[key] = current + 1
+        if bot_id:
+            claimed_bots.add(bot_id)
+        _TRIGGER_GATE_SEEN_AT[key] = now
+        return True
+
+
+async def _claim_collaboration_leader(channel_id: str, post_id: str) -> bool:
+    """Claim the right to coordinate a multi-Agent post across bot accounts."""
+    global _COLLAB_LEADER_LOCK
+    if _COLLAB_LEADER_LOCK is None:
+        _COLLAB_LEADER_LOCK = asyncio.Lock()
+    now = asyncio.get_running_loop().time()
+    key = f"{channel_id}:{post_id}"
+    async with _COLLAB_LEADER_LOCK:
+        stale = [
+            stale_key
+            for stale_key, seen_at in _COLLAB_LEADERS.items()
+            if now - seen_at > _TRIGGER_GATE_TTL_SECONDS
+        ]
+        for stale_key in stale:
+            _COLLAB_LEADERS.pop(stale_key, None)
+        if key in _COLLAB_LEADERS:
+            return False
+        _COLLAB_LEADERS[key] = now
+        return True
+
 # Reconnect parameters (exponential backoff).
 _RECONNECT_BASE_DELAY = 2.0
 _RECONNECT_MAX_DELAY = 60.0
 _RECONNECT_JITTER = 0.2
 
 
-def check_mattermost_requirements() -> bool:
+def check_mattermost_requirements(config: Optional[PlatformConfig] = None) -> bool:
     """Return True if the Mattermost adapter can be used."""
-    token = os.getenv("MATTERMOST_TOKEN", "")
-    url = os.getenv("MATTERMOST_URL", "")
+    accounts = list(getattr(config, "accounts", []) or []) if config else []
+    token = (
+        getattr(config, "token", None)
+        if config is not None
+        else os.getenv("MATTERMOST_TOKEN", "")
+    )
+    token = token or os.getenv("MATTERMOST_TOKEN", "")
+    url = (
+        (getattr(config, "extra", {}) or {}).get("url", "")
+        if config is not None
+        else os.getenv("MATTERMOST_URL", "")
+    ) or os.getenv("MATTERMOST_URL", "")
     if not token:
-        logger.debug("Mattermost: MATTERMOST_TOKEN not set")
-        return False
+        if not any(account.get("token") for account in accounts if isinstance(account, dict)):
+            logger.debug("Mattermost: no token configured")
+            return False
     if not url:
-        logger.warning("Mattermost: MATTERMOST_URL not set")
-        return False
+        if not any(account.get("url") for account in accounts if isinstance(account, dict)):
+            logger.warning("Mattermost: URL not configured")
+            return False
     try:
         import aiohttp  # noqa: F401
         return True
@@ -68,10 +252,56 @@ def check_mattermost_requirements() -> bool:
         return False
 
 
+def _copy_platform_config(config: PlatformConfig) -> PlatformConfig:
+    return PlatformConfig(
+        enabled=config.enabled,
+        token=config.token,
+        api_key=config.api_key,
+        home_channel=config.home_channel,
+        accounts=list(config.accounts or []),
+        reply_to_mode=config.reply_to_mode,
+        extra=dict(config.extra or {}),
+    )
+
+
+def _normalize_user_id_list(value: Any) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return [str(value).strip()] if str(value).strip() else []
+
+
 class MattermostAdapter(BasePlatformAdapter):
     """Gateway adapter for Mattermost (self-hosted or cloud)."""
 
-    def __init__(self, config: PlatformConfig):
+    def __init__(self, config: PlatformConfig, account_config: Optional[Dict[str, Any]] = None):
+        account_config = dict(account_config or {})
+        if account_config:
+            config = _copy_platform_config(config)
+            config.token = account_config.get("token") or config.token
+            if account_config.get("url"):
+                config.extra["url"] = account_config["url"]
+            for key in (
+                "bot_name",
+                "bot_display_name",
+                "allowed_user_id",
+                "allowed_user_ids",
+                "personal_channel_id",
+                "personal_channel_name",
+                "gm_channel_id",
+                "gm_channel_name",
+                "reply_mode",
+                "provider",
+                "managed_agent_id",
+                "managed_runtime_id",
+                "managed_workspace_id",
+            ):
+                if key in account_config:
+                    config.extra[key] = account_config[key]
+
         super().__init__(config, Platform.MATTERMOST)
 
         self._base_url: str = (
@@ -82,6 +312,63 @@ class MattermostAdapter(BasePlatformAdapter):
 
         self._bot_user_id: str = ""
         self._bot_username: str = ""
+        self._configured_bot_id: str = str(account_config.get("bot_id") or "")
+        self._account_name: str = str(
+            account_config.get("bot_name")
+            or config.extra.get("bot_name")
+            or ""
+        )
+        self._allowed_user_ids = set(_normalize_user_id_list(
+            account_config.get("allowed_user_ids")
+            or config.extra.get("allowed_user_ids")
+        ))
+        single_allowed_user = (
+            account_config.get("allowed_user_id")
+            or config.extra.get("allowed_user_id")
+            or ""
+        )
+        if single_allowed_user:
+            self._allowed_user_ids.add(str(single_allowed_user).strip())
+        self._personal_channel_id = str(
+            account_config.get("personal_channel_id")
+            or config.extra.get("personal_channel_id")
+            or ""
+        ).strip()
+        self._personal_channel_name = str(
+            account_config.get("personal_channel_name")
+            or config.extra.get("personal_channel_name")
+            or ""
+        ).strip()
+        self._gm_channel_id = str(
+            account_config.get("gm_channel_id")
+            or config.extra.get("gm_channel_id")
+            or ""
+        ).strip()
+        self._gm_channel_name = str(
+            account_config.get("gm_channel_name")
+            or config.extra.get("gm_channel_name")
+            or ""
+        ).strip()
+        self._provider = str(
+            account_config.get("provider")
+            or config.extra.get("provider")
+            or "hermes"
+        ).strip().lower()
+        self._managed_agent_id = str(
+            account_config.get("managed_agent_id")
+            or config.extra.get("managed_agent_id")
+            or ""
+        ).strip()
+        self._managed_runtime_id = str(
+            account_config.get("managed_runtime_id")
+            or config.extra.get("managed_runtime_id")
+            or ""
+        ).strip()
+        self._managed_workspace_id = str(
+            account_config.get("managed_workspace_id")
+            or config.extra.get("managed_workspace_id")
+            or ""
+        ).strip()
 
         # aiohttp session + websocket handle
         self._session: Any = None  # aiohttp.ClientSession
@@ -98,6 +385,9 @@ class MattermostAdapter(BasePlatformAdapter):
 
         # Dedup cache (prevent reprocessing)
         self._dedup = MessageDeduplicator()
+        self._user_is_bot_cache: Dict[str, bool] = {}
+        self._thread_follow_cache: Dict[str, bool] = {}
+        self._multi_parent: Optional["MultiMattermostAdapter"] = None
 
     # ------------------------------------------------------------------
     # HTTP helpers
@@ -108,6 +398,14 @@ class MattermostAdapter(BasePlatformAdapter):
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
         }
+
+    @property
+    def name(self) -> str:
+        if self._bot_username:
+            return f"Mattermost(@{self._bot_username})"
+        if self._account_name:
+            return f"Mattermost(@{self._account_name})"
+        return "Mattermost"
 
     async def _api_get(self, path: str) -> Dict[str, Any]:
         """GET /api/v4/{path}."""
@@ -124,9 +422,87 @@ class MattermostAdapter(BasePlatformAdapter):
             logger.error("MM API GET %s network error: %s", path, exc)
             return {}
 
+    async def _is_bot_user(self, user_id: str) -> bool:
+        if not user_id:
+            return False
+        if user_id in self._user_is_bot_cache:
+            return self._user_is_bot_cache[user_id]
+        if self._session is None:
+            self._user_is_bot_cache[user_id] = False
+            return False
+        try:
+            user = await self._api_get(f"users/{user_id}")
+        except Exception as exc:
+            logger.debug("Could not resolve Mattermost user %s as bot: %s", user_id, exc)
+            user = {}
+        is_bot = bool(user.get("is_bot")) if isinstance(user, dict) else False
+        self._user_is_bot_cache[user_id] = is_bot
+        return is_bot
+
+    async def _dispatch_multica_bridge(
+        self,
+        *,
+        channel_id: str,
+        thread_id: str,
+        post_id: str,
+        sender_id: str,
+        sender_name: str,
+        message_text: str,
+    ) -> bool:
+        if not (self._managed_agent_id and self._managed_runtime_id and self._managed_workspace_id):
+            logger.error("Mattermost: multica account @%s missing managed ids", self._account_name)
+            return False
+        bridge_url = os.getenv(
+            "HERMES_MULTICA_BRIDGE_URL",
+            "http://127.0.0.1:8651/managed/bridge/message",
+        ).strip()
+        bridge_token = os.getenv("HERMES_INTERNAL_BRIDGE_TOKEN", "").strip()
+        if not bridge_url or not bridge_token:
+            logger.error("Mattermost: multica bridge env is not configured")
+            return False
+        import aiohttp
+        bot_user_id = self._bot_user_id or self._configured_bot_id or self._bot_username or self._account_name
+        channel = await self._api_get(f"channels/{channel_id}") if channel_id else {}
+        payload = {
+            "event_id": f"{post_id}:{bot_user_id}",
+            "team_id": str(channel.get("team_id") or ""),
+            "bot_id": bot_user_id,
+            "bot_username": self._bot_username or self._account_name,
+            "agent_id": self._managed_agent_id,
+            "runtime_id": self._managed_runtime_id,
+            "workspace_id": self._managed_workspace_id,
+            "channel_id": channel_id,
+            "root_post_id": thread_id or post_id,
+            "thread_id": thread_id,
+            "post_id": post_id,
+            "sender_id": sender_id,
+            "sender_name": sender_name,
+            "message": message_text,
+            "bot_token": self._token,
+        }
+        try:
+            async with self._session.post(
+                bridge_url,
+                headers={
+                    "Authorization": f"Bearer {bridge_token}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                raw = await resp.text()
+                if resp.status >= 400:
+                    logger.error("Mattermost: multica bridge failed HTTP %s: %s", resp.status, raw[:500])
+                    return False
+                logger.info("Mattermost: multica bridge queued post=%s response=%s", post_id, raw[:500])
+                return True
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Mattermost: multica bridge request failed: %s", exc)
+            return False
+
     async def _api_post(
-        self, path: str, payload: Dict[str, Any]
-    ) -> Dict[str, Any]:
+        self, path: str, payload: Any
+    ) -> Any:
         """POST /api/v4/{path} with JSON body."""
         import aiohttp
         url = f"{self._base_url}/api/v4/{path.lstrip('/')}"
@@ -137,7 +513,17 @@ class MattermostAdapter(BasePlatformAdapter):
             ) as resp:
                 if resp.status >= 400:
                     body = await resp.text()
-                    logger.error("MM API POST %s → %s: %s", path, resp.status, body[:200])
+                    logger.error(
+                        "MM API POST %s → %s payload=%s error=%s",
+                        path,
+                        resp.status,
+                        {
+                            key: payload.get(key)
+                            for key in ("channel_id", "root_id", "props")
+                            if isinstance(payload, dict) and key in payload
+                        },
+                        body[:300],
+                    )
                     return {}
                 return await resp.json()
         except aiohttp.ClientError as exc:
@@ -214,6 +600,12 @@ class MattermostAdapter(BasePlatformAdapter):
 
         self._bot_user_id = me["id"]
         self._bot_username = me.get("username", "")
+        if self._configured_bot_id and self._configured_bot_id != self._bot_user_id:
+            logger.warning(
+                "Mattermost: configured bot_id %s does not match authenticated user %s",
+                self._configured_bot_id,
+                self._bot_user_id,
+            )
         logger.info(
             "Mattermost: authenticated as @%s (%s) on %s",
             self._bot_username,
@@ -261,24 +653,143 @@ class MattermostAdapter(BasePlatformAdapter):
             return SendResult(success=True)
 
         formatted = self.format_message(content)
+        allow_smart_office_cards = bool(
+            isinstance(metadata, dict)
+            and metadata.get("smart_office_intent")
+        )
+        clean_formatted, smart_office_envelope = split_smart_office_envelope(formatted)
+        if smart_office_envelope:
+            formatted = clean_formatted
+            if not allow_smart_office_cards:
+                logger.info(
+                    "[SmartOffice:JSON_Extract] envelope stripped without card render because request was not smart-office intent"
+                )
         chunks = self.truncate_message(formatted, MAX_POST_LENGTH)
 
         last_id = None
+        metadata_thread_id = None
+        metadata_props = None
+        if isinstance(metadata, dict):
+            metadata_thread_id = metadata.get("thread_id")
+            if isinstance(metadata.get("props"), dict):
+                metadata_props = metadata["props"]
         for chunk in chunks:
             payload: Dict[str, Any] = {
                 "channel_id": chat_id,
                 "message": chunk,
             }
-            # Thread support: reply_to is the root post ID.
-            if reply_to and self._reply_mode == "thread":
+            if metadata_props:
+                payload["props"] = metadata_props
+            if smart_office_envelope and allow_smart_office_cards:
+                props = dict(payload.get("props") or {})
+                props[SMART_OFFICE_PROP] = smart_office_envelope
+                payload["props"] = props
+            # Thread support: metadata thread_id is the canonical root post ID
+            # for incoming threaded messages. reply_to remains a compatibility
+            # fallback for callers using the older adapter contract.
+            if metadata_thread_id:
+                payload["root_id"] = str(metadata_thread_id)
+            elif reply_to and self._reply_mode == "thread":
                 payload["root_id"] = reply_to
 
             data = await self._api_post("posts", payload)
             if not data or "id" not in data:
+                logger.error(
+                    "Mattermost: send-failed bot=@%s(%s) channel=%s root=%s reply_to=%s",
+                    self._bot_username or self._account_name,
+                    self._bot_user_id,
+                    chat_id,
+                    payload.get("root_id"),
+                    reply_to,
+                )
                 return SendResult(success=False, error="Failed to create post")
             last_id = data["id"]
 
         return SendResult(success=True, message_id=last_id)
+
+    async def send_gm_review_card(self, chat_id: str, review: Dict[str, Any]) -> SendResult:
+        review_id = str(review.get("id") or "")
+        source_channel = str(review.get("source_channel_name") or review.get("source_channel_id") or "未知频道")
+        requester = str(review.get("request_user_name") or review.get("request_user_id") or "未知用户")
+        original = str(review.get("original_message") or "")
+        suggested = str(review.get("suggested_response") or "")
+        reason = str((review.get("review") or {}).get("reason") or "需要 Owner 确认披露边界")
+        layer = str((review.get("review") or {}).get("layer") or "gm")
+        risk = (review.get("review") or {}).get("risk", 0)
+        source_context_line = "原消息没有可跳转的上下文链接。"
+        action_url = (os.getenv("HERMES_GM_ACTION_URL") or "").strip()
+        public_base = (
+            os.getenv("HERMES_PUBLIC_BASE_URL")
+            or os.getenv("MATTERMOST_PUBLIC_URL")
+            or os.getenv("MM_SITE_URL")
+            or ""
+        ).strip().rstrip("/")
+        if review_id:
+            context_path = f"/api/hermes/gm/context/{review_id}"
+            context_link = f"{public_base}{context_path}" if public_base else context_path
+            source_context_line = f"[查看原消息上下文]({context_link})"
+        if not action_url:
+            if public_base:
+                action_url = f"{public_base}/api/hermes/gm/actions"
+            else:
+                action_url = "http://127.0.0.1:8643/api/hermes/gm/actions"
+        props = {
+            "attachments": [
+                {
+                    "color": "#f59e0b",
+                    "pretext": "GM Agent 需要你确认这次 Agent 披露是否允许",
+                    "title": f"来自 {source_channel} 的 @{self._bot_username or self._account_name} 调用",
+                    "text": (
+                        f"**触发用户**：@{requester}\n\n"
+                        f"**原始发言**：\n> {original[:900]}\n\n"
+                        f"**Hermes 建议回复**：\n> {(suggested or '建议回复生成中，请稍后刷新审批卡。')[:1500]}\n\n"
+                        f"**判断层级**：{layer}\n\n"
+                        f"**风险分**：{risk}\n\n"
+                        f"**原因**：{reason}\n\n"
+                        f"{source_context_line}"
+                    ),
+                    "footer": f"GM Review ID: {review_id}",
+                    "actions": [
+                        {
+                            "id": "approve",
+                            "name": "同意回复",
+                            "type": "button",
+                            "style": "success",
+                            "integration": {
+                                "url": action_url,
+                                "context": {"review_id": review_id, "decision": "approve"},
+                            },
+                        },
+                        {
+                            "id": "reject",
+                            "name": "拒绝回复",
+                            "type": "button",
+                            "style": "danger",
+                            "integration": {
+                                "url": action_url,
+                                "context": {"review_id": review_id, "decision": "reject"},
+                            },
+                        },
+                        {
+                            "id": "edit",
+                            "name": "编辑建议回复",
+                            "type": "button",
+                            "style": "primary",
+                            "integration": {
+                                "url": action_url,
+                                "context": {"review_id": review_id, "decision": "edit"},
+                            },
+                        },
+                    ],
+                }
+            ],
+            "hermes_gm_review": review_id,
+        }
+        return await self.send(
+            chat_id,
+            "🛡️ **GM Agent 审批卡**",
+            metadata={"props": props, "bot_id": self._bot_user_id},
+        )
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         """Return channel name and type."""
@@ -302,6 +813,65 @@ class MattermostAdapter(BasePlatformAdapter):
             f"users/{self._bot_user_id}/typing",
             {"channel_id": chat_id},
         )
+
+    def _message_mentions_this_bot(self, message_text: str) -> bool:
+        mention_patterns = [
+            f"@{self._bot_username}",
+            f"@{self._bot_user_id}",
+        ]
+        return any(
+            _contains_mattermost_mention(message_text, pattern)
+            for pattern in mention_patterns
+        )
+
+    def _available_collaboration_bots(
+        self,
+        *,
+        channel_id: str | None = None,
+        channel_policy: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        parent = self._multi_parent
+        if parent:
+            return parent.available_bots(channel_id=channel_id, channel_policy=channel_policy)
+        bot_id = self._bot_user_id or self._configured_bot_id
+        profile = get_agent_profile(bot_id)
+        return [
+            {
+                "bot_id": bot_id,
+                "username": self._bot_username or self._account_name,
+                "display_name": profile.get("display_name") or self._bot_username or self._account_name,
+                **profile,
+            }
+        ]
+
+    async def _thread_allows_unmentioned_followup(self, thread_id: str) -> bool:
+        """Allow thread auto-followup only when this bot is part of the thread.
+
+        A channel-level "open bot access" should let people mention any bot;
+        it must not turn every threaded reply into a broadcast to every bot in
+        that channel.  For unmentioned thread replies, require the root post to
+        either be authored by this bot or explicitly mention this bot.
+        """
+        if not thread_id:
+            return False
+        cached = self._thread_follow_cache.get(thread_id)
+        if cached is not None:
+            return cached
+        try:
+            root_post = await self._api_get(f"posts/{thread_id}")
+        except Exception:
+            root_post = {}
+        allowed = bool(
+            root_post
+            and (
+                root_post.get("user_id") == self._bot_user_id
+                or self._message_mentions_this_bot(str(root_post.get("message") or ""))
+            )
+        )
+        self._thread_follow_cache[thread_id] = allowed
+        if len(self._thread_follow_cache) > 1000:
+            self._thread_follow_cache.clear()
+        return allowed
 
     async def edit_message(
         self, chat_id: str, message_id: str, content: str
@@ -473,9 +1043,7 @@ class MattermostAdapter(BasePlatformAdapter):
 
         p = Path(file_path)
         if not p.exists():
-            return await self.send(
-                chat_id, f"{caption or ''}\n(file not found: {file_path})", reply_to
-            )
+            return SendResult(success=False, error=f"File not found: {file_path}")
 
         fname = file_name or p.name
         ct = mimetypes.guess_type(fname)[0] or "application/octet-stream"
@@ -612,6 +1180,534 @@ class MattermostAdapter(BasePlatformAdapter):
 
         # For DMs, user_id is sufficient.  For channels, check for @mention.
         message_text = post.get("message", "")
+        mention_patterns = [
+            f"@{self._bot_username}",
+            f"@{self._bot_user_id}",
+        ]
+        has_mention = self._message_mentions_this_bot(message_text)
+
+        # Resolve sender info before policy checks.
+        sender_id = post.get("user_id", "")
+        sender_name = data.get("sender_name", "").lstrip("@") or sender_id
+        policy = get_agent_policy(self._bot_user_id or self._configured_bot_id)
+        channel_policy = get_channel_policy(channel_id)
+        bot_identity = self._bot_username or self._account_name or self._bot_user_id
+        tracked_bot_id = self._bot_user_id or self._configured_bot_id or ""
+        task_id: Optional[str] = None
+
+        try:
+            available_bots = self._available_collaboration_bots(
+                channel_id=channel_id,
+                channel_policy=channel_policy,
+            )
+        except TypeError:
+            available_bots = self._available_collaboration_bots()
+        all_mentions = parse_all_mentions(message_text, available_bots)
+        explicit_bot_mentions_present = bool(all_mentions)
+        if explicit_bot_mentions_present or not manager_enabled(channel_policy):
+            route_decision = infer_route_decision(
+                message_text=message_text,
+                mentions=all_mentions,
+                available_bots=available_bots,
+                channel_policy=channel_policy,
+            )
+        else:
+            route_decision = decide_no_mention_route(
+                channel_id=channel_id,
+                message_text=message_text,
+                channel_policy=channel_policy,
+                available_bots=available_bots,
+            )
+        sender_is_bot = await self._is_bot_user(sender_id)
+        auto_triggered_by_intent = (
+            route_decision.triggered
+            and route_decision.trigger_kind == "no_mention_intent"
+            and not sender_is_bot
+        )
+        if (
+            auto_triggered_by_intent
+            and route_decision.primary_bot_id
+            and route_decision.primary_bot_id != tracked_bot_id
+        ):
+            upsert_agent_task(
+                task_id=make_task_id(post_id, tracked_bot_id),
+                post_id=post_id,
+                channel_id=channel_id,
+                thread_id=post.get("root_id") or post_id,
+                bot_id=tracked_bot_id,
+                bot_username=bot_identity,
+                status="dropped",
+                reason="not_primary_agent",
+                sender_id=sender_id,
+                sender_name=sender_name,
+                message_preview=message_text,
+                visibility="audit",
+                trigger_kind="no_mention_intent",
+                source_post_id=post_id,
+            )
+            logger.debug(
+                "Mattermost: no-mention route skipped post %s for @%s primary=%s intent=%s reason=%s",
+                post_id,
+                bot_identity,
+                route_decision.primary_username or route_decision.primary_bot_id,
+                route_decision.intent,
+                route_decision.reason,
+            )
+            return
+        if (
+            route_decision.triggered
+            and route_decision.trigger_kind != "no_mention_intent"
+            and route_decision.primary_bot_id
+            and route_decision.primary_bot_id != tracked_bot_id
+            and (not has_mention or route_decision.visible_mode == "primary_only")
+        ):
+            if route_decision.visible_mode == "primary_only":
+                upsert_agent_task(
+                    task_id=make_task_id(post_id, tracked_bot_id),
+                    post_id=post_id,
+                    channel_id=channel_id,
+                    thread_id=post.get("root_id") or post_id,
+                    bot_id=tracked_bot_id,
+                    bot_username=bot_identity,
+                    status="dropped",
+                    reason="primary_agent_selected",
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    message_preview=message_text,
+                    visibility="audit",
+                    trigger_kind="explicit_primary_only",
+                    source_post_id=post_id,
+                )
+            logger.debug(
+                "Mattermost: route decision skipped post %s for @%s primary=%s intent=%s reason=%s",
+                post_id,
+                bot_identity,
+                route_decision.primary_username or route_decision.primary_bot_id,
+                route_decision.intent,
+                route_decision.reason,
+            )
+            return
+        if route_decision.route == MentionRoute.COLLABORATIVE:
+            if not await _claim_collaboration_leader(channel_id, post_id):
+                return
+
+            parent = self._multi_parent
+            adapters_by_bot_id = parent.adapters_by_bot_id() if parent else {tracked_bot_id: self}
+            root_thread_id = post.get("root_id") or post_id
+            planned_no_mention_collaboration = route_decision.trigger_kind == "no_mention_intent"
+            collaboration_roles = (
+                infer_collaboration_roles(message_text, all_mentions)
+                if not planned_no_mention_collaboration
+                else None
+            )
+            if sender_is_bot:
+                for target_item in route_decision.targets:
+                    target_policy = get_agent_policy(target_item.bot_id)
+                    if target_policy.get("allow_a2a", False):
+                        continue
+                    upsert_agent_task(
+                        task_id=make_task_id(post_id, target_item.bot_id),
+                        post_id=post_id,
+                        channel_id=channel_id,
+                        thread_id=root_thread_id,
+                        bot_id=target_item.bot_id,
+                        bot_username=target_item.username,
+                        status="dropped",
+                        reason="a2a_blocked",
+                        sender_id=sender_id,
+                        sender_name=sender_name,
+                        message_preview=message_text,
+                        visibility="audit",
+                        trigger_kind="bot_to_bot_blocked",
+                        source_post_id=post_id,
+                    )
+                logger.debug("Mattermost: hidden A2A audit recorded for bot-authored collaborative-looking post %s", post_id)
+                return
+            try:
+                max_triggers = int(
+                    channel_policy.get("max_collaboration_agents_per_message")
+                    or len(route_decision.targets)
+                )
+            except (TypeError, ValueError):
+                max_triggers = len(route_decision.targets)
+            if max_triggers <= 0:
+                max_triggers = 0
+
+            mention_payloads: list[dict[str, Any]] = []
+            if planned_no_mention_collaboration:
+                for idx, target in enumerate(route_decision.targets):
+                    assigned = target.assigned_instruction or (
+                        f"你是本次自然语言多 Agent 编排中的 @{target.username}。\n"
+                        f"全局目标：{message_text}\n"
+                        "请只完成与你角色相关的部分，并把结果写成可被最终汇总引用的结构化内容。"
+                    )
+                    mention_payloads.append(
+                        {
+                            "bot_id": target.bot_id,
+                            "username": target.username,
+                            "display_name": target.display_name,
+                            "subtask_title": f"Step {idx + 1}: @{target.username} - {target.assignment_role or target.role}",
+                            "assigned_instruction": assigned,
+                            "route_role": target.role,
+                            "assignment_role": target.assignment_role,
+                            "visibility": target.visibility or "public",
+                        }
+                    )
+            else:
+                for mention in all_mentions:
+                    assigned = assigned_instruction_for(
+                        message_text=message_text,
+                        mention=mention,
+                        mentions=all_mentions,
+                    )
+                    mention_payloads.append(
+                        {
+                            "bot_id": mention.bot_id,
+                            "username": mention.username,
+                            "display_name": mention.display_name,
+                            "subtask_title": f"Step {mention.order + 1}: @{mention.username}",
+                            "assigned_instruction": assigned,
+                            "visibility": "public",
+                        }
+                    )
+
+            collab_task = create_collaboration_task(
+                post_id=post_id,
+                channel_id=channel_id,
+                thread_id=root_thread_id,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                message_text=message_text,
+                mentions=mention_payloads,
+            )
+            collab_task_id = str(collab_task.get("task_id") or "")
+            dispatchable: list[dict[str, Any]] = []
+            subtasks_by_bot = {
+                str(item.get("bot_id") or ""): item
+                for item in (collab_task.get("subtasks") or [])
+                if isinstance(item, dict)
+            }
+
+            _open_channels_env = os.getenv("MATTERMOST_OPEN_CHANNELS", "")
+            _open_channels = {ch.strip() for ch in _open_channels_env.split(",") if ch.strip()}
+            channel_is_open = (
+                bool(channel_policy.get("open_bot_access"))
+                if has_channel_policy(channel_id)
+                else channel_id in _open_channels
+            )
+
+            for idx, mention_payload in enumerate(mention_payloads):
+                target_bot_id = str(mention_payload.get("bot_id") or "")
+                target = adapters_by_bot_id.get(target_bot_id)
+                target_name = str(mention_payload.get("username") or target_bot_id)
+                subtask = dict(subtasks_by_bot.get(target_bot_id) or {})
+                subtask_id = str(subtask.get("subtask_id") or f"{collab_task_id}:{target_bot_id}")
+                agent_task_id = make_task_id(post_id, target_bot_id)
+                assigned = str(subtask.get("assigned_instruction") or mention_payload.get("assigned_instruction") or "")
+                subtask_visibility = str(subtask.get("visibility") or mention_payload.get("visibility") or "public")
+                reason = ""
+
+                target_policy = get_agent_policy(target_bot_id)
+                if channel_policy.get("paused_all_agents"):
+                    reason = "channel_paused"
+                elif target_bot_id in set(channel_policy.get("paused_bot_ids") or []):
+                    reason = "bot_paused"
+                elif sender_is_bot and not target_policy.get("allow_a2a", False):
+                    reason = "a2a_blocked"
+                elif idx >= max_triggers:
+                    reason = "max_collaboration_agents_per_message"
+                elif not target:
+                    reason = "bot_adapter_unavailable"
+                else:
+                    # A collaborative route is created only when the user
+                    # explicitly @mentions multiple bots in the same message.
+                    # Treat those named bots as the allowed execution set for
+                    # this post; ordinary non-owner channel access remains
+                    # enforced by the single-agent path below.
+                    target_allowed_users = getattr(target, "_allowed_user_ids", set())
+                    sender_is_owner = not target_allowed_users or sender_id in target_allowed_users
+                    if (
+                        chat_type != "dm"
+                        and not sender_is_owner
+                        and not channel_is_open
+                        and not target_policy.get("allow_non_owner_channel_invite", False)
+                    ):
+                        if planned_no_mention_collaboration:
+                            reason = "channel_bot_access_closed"
+                        else:
+                            logger.debug(
+                                "Mattermost: collaboration explicit mention bypassed channel access gate "
+                                "post=%s sender=%s bot=%s",
+                                post_id,
+                                sender_id,
+                                target_name,
+                            )
+
+                if reason:
+                    if reason in {"max_triggers_per_message", "max_collaboration_agents_per_message"}:
+                        record_storm_alert(
+                            channel_id=channel_id,
+                            post_id=post_id,
+                            bot_id=target_bot_id,
+                            bot_username=target_name,
+                            accepted_count=min(idx, max_triggers),
+                            max_triggers=max_triggers,
+                        )
+                    record_drop_notice(
+                        channel_id=channel_id,
+                        post_id=post_id,
+                        bot_id=target_bot_id,
+                        bot_username=target_name,
+                        code=reason,
+                        message=f"@{target_name} 未回复：{reason}",
+                    )
+                    upsert_agent_task(
+                        task_id=agent_task_id,
+                        post_id=post_id,
+                        channel_id=channel_id,
+                        thread_id=root_thread_id,
+                        bot_id=target_bot_id,
+                        bot_username=target_name,
+                        status="dropped" if reason != "bot_adapter_unavailable" else "failed",
+                        reason=reason,
+                        sender_id=sender_id,
+                        sender_name=sender_name,
+                        message_preview=message_text,
+                        collaboration_task_id=collab_task_id,
+                        subtask_id=subtask_id,
+                        assigned_instruction=assigned,
+                        subtask_title=str(subtask.get("subtask_title") or mention_payload.get("subtask_title") or f"Step {idx + 1}: @{target_name}"),
+                        current_step=reason,
+                        visibility=subtask_visibility,
+                        trigger_kind="collaboration_dispatch",
+                        initiator_post_id=post_id,
+                    )
+                    continue
+
+                upsert_agent_task(
+                    task_id=agent_task_id,
+                    post_id=post_id,
+                    channel_id=channel_id,
+                    thread_id=root_thread_id,
+                    bot_id=target_bot_id,
+                    bot_username=target_name,
+                    status="queued",
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    message_preview=message_text,
+                    collaboration_task_id=collab_task_id,
+                    subtask_id=subtask_id,
+                    assigned_instruction=assigned,
+                    subtask_title=str(subtask.get("subtask_title") or mention_payload.get("subtask_title") or f"Step {idx + 1}: @{target_name}"),
+                    current_step="queued",
+                    visibility=subtask_visibility,
+                    trigger_kind="collaboration_dispatch",
+                    initiator_post_id=post_id,
+                )
+                subtask["agent_task_id"] = agent_task_id
+                subtask["assigned_instruction"] = assigned
+                dispatchable.append(subtask)
+
+            if dispatchable:
+                finalizer_subtask = None
+                finalizer_bot_id = (
+                    route_decision.finalizer_bot_id
+                    if planned_no_mention_collaboration
+                    else ((collaboration_roles or None).finalizer_bot_id if collaboration_roles else "")
+                )
+                finalizer_needs_callback = (
+                    route_decision.finalizer_needs_callback
+                    if planned_no_mention_collaboration
+                    else ((collaboration_roles or None).finalizer_needs_callback if collaboration_roles else False)
+                )
+                finalizer_instruction = (
+                    route_decision.finalizer_instruction
+                    if planned_no_mention_collaboration
+                    else ((collaboration_roles or None).finalizer_instruction if collaboration_roles else "")
+                )
+                finalizer_username = (
+                    route_decision.finalizer_username
+                    if planned_no_mention_collaboration
+                    else ((collaboration_roles or None).finalizer_username if collaboration_roles else "")
+                )
+                if finalizer_needs_callback and finalizer_bot_id:
+                    for item in dispatchable:
+                        if str(item.get("bot_id") or "") != finalizer_bot_id:
+                            continue
+                        finalizer_subtask = dict(item)
+                        finalizer_subtask["agent_task_id"] = f"{make_task_id(post_id, finalizer_bot_id)}:finalizer"
+                        finalizer_subtask["assigned_instruction"] = finalizer_instruction
+                        finalizer_subtask["subtask_title"] = (
+                            f"Finalizer: @{finalizer_username or item.get('bot_username') or item.get('bot_id')}"
+                        )
+                        break
+                logger.info(
+                    "Mattermost: dispatching collaborative post %s task=%s bots=%s finalizer=%s reason=%s",
+                    post_id,
+                    collab_task_id,
+                    [item.get("bot_username") or item.get("bot_id") for item in dispatchable],
+                    (finalizer_subtask or {}).get("bot_username") or (finalizer_subtask or {}).get("bot_id") or "",
+                    route_decision.reason if planned_no_mention_collaboration else ((collaboration_roles or None).reason if collaboration_roles else ""),
+                )
+                await dispatch_subtasks(
+                    collab_task_id=collab_task_id,
+                    post=post,
+                    channel_id=channel_id,
+                    chat_type=chat_type,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    thread_id=root_thread_id,
+                    subtasks=dispatchable,
+                    adapters_by_bot_id=adapters_by_bot_id,
+                    publish_final_summary=_should_publish_collaboration_summary(channel_policy),
+                    finalizer_subtask=finalizer_subtask,
+                )
+            return
+
+        def mark_task(
+            status: str,
+            reason: str = "",
+            *,
+            visibility: str = "",
+            trigger_kind: str = "",
+        ) -> None:
+            if not task_id:
+                return
+            try:
+                upsert_agent_task(
+                    task_id=task_id,
+                    post_id=post_id,
+                    channel_id=channel_id,
+                    thread_id=post.get("root_id") or "",
+                    bot_id=tracked_bot_id,
+                    bot_username=bot_identity,
+                    status=status,
+                    reason=reason,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    message_preview=post.get("message", ""),
+                    visibility=visibility,
+                    trigger_kind=trigger_kind,
+                    source_post_id=post_id if visibility == "audit" else "",
+                )
+            except Exception as exc:
+                logger.debug("Mattermost: failed to update Agent task ledger: %s", exc)
+
+        if has_mention or channel_type_raw == "D" or auto_triggered_by_intent:
+            task_id = make_task_id(post_id, tracked_bot_id)
+            mark_task("detected")
+
+        if channel_policy.get("paused_all_agents"):
+            record_drop_notice(
+                channel_id=channel_id,
+                post_id=post_id,
+                bot_id=self._bot_user_id or self._configured_bot_id or "",
+                bot_username=bot_identity,
+                code="channel_paused",
+                message="该 Channel 已暂停所有 Agent，Bot 未回复。",
+            )
+            logger.info(
+                "Mattermost: channel-paused-dropped post %s for @%s in channel %s",
+                post_id,
+                bot_identity,
+                channel_id,
+            )
+            mark_task("dropped", "channel_paused")
+            return
+        if self._bot_user_id in set(channel_policy.get("paused_bot_ids") or []):
+            record_drop_notice(
+                channel_id=channel_id,
+                post_id=post_id,
+                bot_id=self._bot_user_id or self._configured_bot_id or "",
+                bot_username=bot_identity,
+                code="bot_paused",
+                message=f"@{bot_identity} 已在该 Channel 暂停，Bot 未回复。",
+            )
+            logger.info(
+                "Mattermost: bot-paused-dropped post %s for @%s in channel %s",
+                post_id,
+                bot_identity,
+                channel_id,
+            )
+            mark_task("dropped", "bot_paused")
+            return
+
+        if not policy.get("allow_a2a", False) and sender_is_bot:
+            if channel_type_raw != "D" and not has_mention:
+                return
+            record_drop_notice(
+                channel_id=channel_id,
+                post_id=post_id,
+                bot_id=self._bot_user_id or self._configured_bot_id or "",
+                bot_username=bot_identity,
+                code="a2a_blocked",
+                message=f"@{bot_identity} 未回复：当前策略禁止 Bot 互相触发。",
+            )
+            logger.debug(
+                "Mattermost: A2A-dropped post %s from bot user %s for @%s",
+                post_id,
+                sender_id,
+                self._bot_username or self._account_name or self._bot_user_id,
+            )
+            mark_task("dropped", "a2a_blocked", visibility="audit", trigger_kind="bot_to_bot_blocked")
+            return
+        if sender_is_bot and policy.get("allow_a2a", False):
+            logger.debug(
+                "Mattermost: A2A-accepted post %s from bot user %s for @%s "
+                "(channel=%s, has_mention=%s)",
+                post_id,
+                sender_id,
+                self._bot_username or self._account_name or self._bot_user_id,
+                channel_id,
+                has_mention,
+            )
+
+        mentions_all = bool(re.search(r"(^|[\s.,;:!?])@(all|channel|here)\b", message_text, re.IGNORECASE))
+        if mentions_all and not has_mention and not policy.get("reply_on_all_mentions", False):
+            record_drop_notice(
+                channel_id=channel_id,
+                post_id=post_id,
+                bot_id=self._bot_user_id or self._configured_bot_id or "",
+                bot_username=bot_identity,
+                code="all_mentions_disabled",
+                message=f"@{bot_identity} 未回复：当前策略不响应 @all / @channel。",
+            )
+            logger.debug(
+                "Mattermost: @all/@channel-dropped post %s for @%s",
+                post_id,
+                self._bot_username or self._account_name or self._bot_user_id,
+            )
+            return
+        if mentions_all and not has_mention and policy.get("reply_on_all_mentions", False):
+            if not task_id:
+                task_id = make_task_id(post_id, tracked_bot_id)
+                mark_task("detected")
+            logger.debug(
+                "Mattermost: @all/@channel-accepted post %s for @%s "
+                "(channel=%s, sender=%s)",
+                post_id,
+                self._bot_username or self._account_name or self._bot_user_id,
+                channel_id,
+                sender_id,
+            )
+
+        thread_id = post.get("root_id") or None
+        if thread_id and not has_mention and not policy.get("reply_in_threads", True):
+            record_drop_notice(
+                channel_id=channel_id,
+                post_id=post_id,
+                bot_id=self._bot_user_id or self._configured_bot_id or "",
+                bot_username=bot_identity,
+                code="thread_replies_disabled",
+                message=f"@{bot_identity} 未回复：当前策略不自动响应 Thread。",
+            )
+            logger.debug(
+                "Mattermost: thread-dropped post %s for @%s",
+                post_id,
+                self._bot_username or self._account_name or self._bot_user_id,
+            )
+            mark_task("dropped", "thread_replies_disabled")
+            return
 
         # Mention-gating for non-DM channels.
         # Config (env vars):
@@ -625,36 +1721,256 @@ class MattermostAdapter(BasePlatformAdapter):
             free_channels_raw = os.getenv("MATTERMOST_FREE_RESPONSE_CHANNELS", "")
             free_channels = {ch.strip() for ch in free_channels_raw.split(",") if ch.strip()}
             is_free_channel = channel_id in free_channels
+            policy_allows_thread_followup = False
+            if (
+                thread_id
+                and not has_mention
+                and not explicit_bot_mentions_present
+                and policy.get("reply_in_threads", True)
+            ):
+                policy_allows_thread_followup = await self._thread_allows_unmentioned_followup(thread_id)
+            policy_allows_all_mention = bool(mentions_all and policy.get("reply_on_all_mentions", False))
+            policy_allows_agentic_auto_trigger = bool(auto_triggered_by_intent)
 
-            mention_patterns = [
-                f"@{self._bot_username}",
-                f"@{self._bot_user_id}",
-            ]
-            has_mention = any(
-                pattern.lower() in message_text.lower()
-                for pattern in mention_patterns
-            )
-
-            if require_mention and not is_free_channel and not has_mention:
+            if (
+                require_mention
+                and not is_free_channel
+                and not has_mention
+                and not policy_allows_thread_followup
+                and not policy_allows_all_mention
+                and not policy_allows_agentic_auto_trigger
+            ):
                 logger.debug(
                     "Mattermost: skipping non-DM message without @mention (channel=%s)",
                     channel_id,
                 )
                 return
+            if policy_allows_agentic_auto_trigger:
+                logger.info(
+                    "Mattermost: no-mention auto-trigger post %s bot=@%s intent=%s confidence=%.2f reason=%s",
+                    post_id,
+                    bot_identity,
+                    route_decision.intent,
+                    route_decision.confidence,
+                    route_decision.reason,
+                )
 
             # Strip @mention from the message text so the agent sees clean input.
             if has_mention:
-                for pattern in mention_patterns:
-                    message_text = re.sub(
-                        re.escape(pattern), "", message_text, flags=re.IGNORECASE
-                    ).strip()
+                if route_decision.visible_mode == "primary_only":
+                    message_text = strip_bot_mentions(message_text, all_mentions).strip()
+                else:
+                    for pattern in mention_patterns:
+                        message_text = _strip_mattermost_mention(message_text, pattern).strip()
+                if not message_text:
+                    message_text = "请简要介绍你现在可以帮助用户做什么，并提示用户可以继续提问。"
 
-        # Resolve sender info.
-        sender_id = post.get("user_id", "")
-        sender_name = data.get("sender_name", "").lstrip("@") or sender_id
+        # Per-bot ACL: drop the message unless the sender is in the bot's
+        # configured allowlist. Channels listed in MATTERMOST_OPEN_CHANNELS
+        # bypass this filter, so anyone in the channel can talk to any bot
+        # (used by the "all-bots-open" demo channel).
+        # Logged at INFO (not DEBUG) so the log dashboard surfaces the drops.
+        _open_channels_env = os.getenv("MATTERMOST_OPEN_CHANNELS", "")
+        _open_channels = {ch.strip() for ch in _open_channels_env.split(",") if ch.strip()}
+        _channel_is_open = (
+            bool(channel_policy.get("open_bot_access"))
+            if has_channel_policy(channel_id)
+            else channel_id in _open_channels
+        )
+        _sender_is_owner = not self._allowed_user_ids or sender_id in self._allowed_user_ids
+        if (
+            chat_type == "dm"
+            and not _sender_is_owner
+            and not policy.get("allow_non_owner_dm", False)
+        ):
+            record_drop_notice(
+                channel_id=channel_id,
+                post_id=post_id,
+                bot_id=self._bot_user_id or self._configured_bot_id or "",
+                bot_username=bot_identity,
+                code="non_owner_dm_blocked",
+                message=f"@{bot_identity} 未回复：该 Bot 不允许非 Owner 私聊调用。",
+            )
+            logger.debug(
+                "Mattermost: non-owner DM-dropped post %s from %s for @%s",
+                post_id,
+                sender_id,
+                self._bot_username or self._account_name or self._bot_user_id,
+            )
+            mark_task("dropped", "non_owner_dm_blocked")
+            return
+        _dm_allowed_by_policy = (
+            chat_type == "dm"
+            and not _sender_is_owner
+            and policy.get("allow_non_owner_dm", False)
+        )
+        _channel_allowed_by_policy = (
+            chat_type != "dm"
+            and not _sender_is_owner
+            and policy.get("allow_non_owner_channel_invite", False)
+        )
+        if (not _channel_is_open
+                and not _dm_allowed_by_policy
+                and not _channel_allowed_by_policy
+                and self._allowed_user_ids
+                and sender_id not in self._allowed_user_ids):
+            record_drop_notice(
+                channel_id=channel_id,
+                post_id=post_id,
+                bot_id=self._bot_user_id or self._configured_bot_id or "",
+                bot_username=bot_identity,
+                code="channel_bot_access_closed",
+                message=(
+                    f"@{bot_identity} 未回复：该 Channel 未开启“允许成员 @ 其它人的 Bot”。"
+                ),
+            )
+            logger.debug(
+                "Mattermost: @%s ACL-dropped post %s from %s in channel %s "
+                "(allowed=%s, open_channels=%s)",
+                self._bot_username or self._account_name or self._bot_user_id,
+                post_id,
+                sender_id,
+                channel_id,
+                sorted(self._allowed_user_ids),
+                sorted(_open_channels),
+            )
+            mark_task("dropped", "channel_bot_access_closed")
+            return
 
-        # Thread support: if the post is in a thread, use root_id.
-        thread_id = post.get("root_id") or None
+        should_apply_gm_review = (
+            not _sender_is_owner
+            and (
+                has_mention
+                or channel_type_raw == "D"
+            )
+        )
+        if should_apply_gm_review:
+            try:
+                from gateway.gm_registry import get_gm_config
+                from gateway.gm_reviewer import evaluate_disclosure
+                from gateway.gm_requests import create_review_request, queue_suggestion
+
+                gm_config = get_gm_config(self._bot_user_id or self._configured_bot_id)
+                if gm_config.get("mode") == "gm_review":
+                    chat_info = await self.get_chat_info(channel_id)
+                    review = await evaluate_disclosure(
+                        config=gm_config,
+                        bot_username=self._bot_username or self._account_name or self._bot_user_id,
+                        sender_name=sender_name,
+                        channel_name=str(chat_info.get("name") or channel_id),
+                        text=message_text,
+                    )
+                    if review.get("decision") == "deny":
+                        await self.send(
+                            channel_id,
+                            f"🛡️ GM Agent 已阻止 @{self._bot_username or self._account_name} 自动回复：{review.get('reason') or '命中披露边界'}",
+                            metadata={"bot_id": self._bot_user_id},
+                        )
+                        logger.info("Mattermost: GM-denied post %s for @%s", post_id, bot_identity)
+                        mark_task("dropped", "gm_denied")
+                        return
+                    if review.get("decision") == "ask_owner":
+                        gm_channel_id = str(
+                            gm_config.get("gm_channel_id")
+                            or self._gm_channel_id
+                            or self._personal_channel_id
+                            or channel_id
+                        )
+                        request = create_review_request(
+                            status="suggesting",
+                            bot_id=self._bot_user_id,
+                            bot_username=self._bot_username or self._account_name or self._bot_user_id,
+                            owner_id=next(iter(self._allowed_user_ids), ""),
+                            gm_channel_id=gm_channel_id,
+                            source_channel_id=channel_id,
+                            source_channel_name=str(chat_info.get("name") or channel_id),
+                            source_channel_type=channel_type_raw,
+                            source_thread_id=thread_id or "",
+                            source_post_id=post_id,
+                            request_user_id=sender_id,
+                            request_user_name=sender_name,
+                            original_message=message_text,
+                            review=review,
+                        )
+                        queue_suggestion(request)
+                        await self.send(
+                            channel_id,
+                            f"🛡️ @{self._bot_username or self._account_name} 正在生成建议回复，并将提交 GM Agent 给 Owner 审批。",
+                            metadata={"bot_id": self._bot_user_id},
+                        )
+                        logger.info(
+                            "Mattermost: GM-review queued post %s review=%s for @%s",
+                            post_id,
+                            request.get("id"),
+                            bot_identity,
+                        )
+                        mark_task("dropped", "gm_review_required")
+                        return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Mattermost: GM review failed closed for post %s: %s", post_id, exc)
+                mark_task("failed", "gm_review_failed")
+                return
+
+        if channel_type_raw != "D" and self._session is not None:
+            try:
+                if auto_triggered_by_intent:
+                    max_triggers = int(channel_policy.get("auto_trigger_max_per_message") or 1)
+                else:
+                    max_triggers = int(channel_policy.get("max_triggers_per_message") or 0)
+            except (TypeError, ValueError):
+                max_triggers = 1
+            if not await _claim_channel_trigger(
+                channel_id=channel_id,
+                post_id=post_id,
+                bot_id=self._bot_user_id,
+                bot_username=bot_identity,
+                max_triggers=max_triggers,
+            ):
+                record_drop_notice(
+                    channel_id=channel_id,
+                    post_id=post_id,
+                    bot_id=self._bot_user_id or self._configured_bot_id or "",
+                    bot_username=bot_identity,
+                    code="max_triggers_per_message",
+                    message=(
+                        f"@{bot_identity} 未回复：该消息已达到 Channel 的 Agent 触发上限。"
+                    ),
+                )
+                logger.debug(
+                    "Mattermost: channel-trigger-limit-dropped post %s for @%s "
+                    "(channel=%s, max=%s)",
+                    post_id,
+                    bot_identity,
+                    channel_id,
+                    max_triggers,
+                )
+                mark_task("dropped", "max_triggers_per_message")
+                return
+
+        if self._provider == "multica":
+            root_thread_id = post.get("root_id") or post_id
+            mark_task("queued", "multica_bridge")
+            await self.send(
+                channel_id,
+                f"@{bot_identity} 已交给 Multica runtime 处理。",
+                metadata={"bot_id": self._bot_user_id, "thread_id": root_thread_id},
+            )
+            ok = await self._dispatch_multica_bridge(
+                channel_id=channel_id,
+                thread_id=root_thread_id,
+                post_id=post_id,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                message_text=message_text,
+            )
+            if not ok:
+                mark_task("failed", "multica_bridge_failed")
+                await self.send(
+                    channel_id,
+                    f"@{bot_identity} 调用 Multica 控制面失败，请检查 bridge 配置和 runtime 状态。",
+                    metadata={"bot_id": self._bot_user_id, "thread_id": root_thread_id},
+                )
+            return
 
         # Determine message type.
         file_ids = post.get("file_ids") or []
@@ -716,7 +2032,26 @@ class MattermostAdapter(BasePlatformAdapter):
             user_id=sender_id,
             user_name=sender_name,
             thread_id=thread_id,
+            bot_id=self._bot_user_id,
         )
+
+        event_metadata = None
+        if task_id:
+            reply_thread_id = post.get("root_id") or post_id
+            event_metadata = {
+                "agent_task_id": task_id,
+                "route_decision": {
+                    "trigger_kind": route_decision.trigger_kind,
+                    "intent": route_decision.intent,
+                    "confidence": route_decision.confidence,
+                    "primary_bot_id": tracked_bot_id if auto_triggered_by_intent else route_decision.primary_bot_id,
+                    "primary_username": bot_identity if auto_triggered_by_intent else route_decision.primary_username,
+                    "visible_mode": route_decision.visible_mode,
+                    "reason": route_decision.reason,
+                },
+            }
+            if reply_thread_id:
+                event_metadata["thread_id"] = str(reply_thread_id)
 
         msg_event = MessageEvent(
             text=message_text,
@@ -726,8 +2061,233 @@ class MattermostAdapter(BasePlatformAdapter):
             message_id=post_id,
             media_urls=media_urls if media_urls else None,
             media_types=media_types if media_types else None,
+            metadata=event_metadata,
         )
 
+        smart_office_intent = (
+            detect_smart_office_intent(message_text)
+            if _should_enable_smart_office_for_event(
+                message_text=message_text,
+                route_decision=route_decision,
+                metadata=event_metadata,
+            )
+            else ""
+        )
+        if smart_office_intent:
+            try:
+                from agent.skill_commands import build_skill_invocation_message
+
+                context_package = await fetch_mattermost_context(self, smart_office_intent, source, post)
+                user_instruction = (
+                    f"User request:\n{message_text}\n\n"
+                    f"{context_package}\n\n"
+                    "Analyze the supplied Mattermost context and include the required Smart Office JSON envelope."
+                )
+                skill_message = build_skill_invocation_message(
+                    "/smart-office",
+                    user_instruction,
+                    task_id=task_id,
+                )
+                if skill_message:
+                    msg_event.text = skill_message
+                    msg_event.auto_skill = None
+                    metadata = dict(msg_event.metadata or {})
+                    metadata["smart_office_intent"] = smart_office_intent
+                    msg_event.metadata = metadata
+                    logger.info(
+                        "[SmartOffice:Intent] matched intent=%s post=%s channel=%s thread=%s",
+                        smart_office_intent,
+                        post_id,
+                        channel_id,
+                        thread_id or "",
+                    )
+            except Exception as exc:
+                logger.warning("[SmartOffice:Intent] context injection failed post=%s error=%s", post_id, exc)
+
+        mark_task("queued")
         await self.handle_message(msg_event)
 
 
+class MultiMattermostAdapter(BasePlatformAdapter):
+    """Aggregate multiple Mattermost bot accounts under one platform adapter."""
+
+    def __init__(self, config: PlatformConfig):
+        super().__init__(config, Platform.MATTERMOST)
+        self._children: List[MattermostAdapter] = [
+            MattermostAdapter(config, account)
+            for account in (config.accounts or [])
+            if isinstance(account, dict) and account.get("token")
+        ]
+        for child in self._children:
+            child._multi_parent = self
+        self._by_bot_id: Dict[str, MattermostAdapter] = {}
+        self._message_owner: Dict[str, MattermostAdapter] = {}
+
+    @property
+    def name(self) -> str:
+        return f"Mattermost({len(self._children)} accounts)"
+
+    def set_message_handler(self, handler):
+        super().set_message_handler(handler)
+        for child in self._children:
+            child.set_message_handler(handler)
+
+    def set_fatal_error_handler(self, handler):
+        super().set_fatal_error_handler(handler)
+        for child in self._children:
+            child.set_fatal_error_handler(handler)
+
+    def set_session_store(self, session_store: Any) -> None:
+        super().set_session_store(session_store)
+        for child in self._children:
+            child.set_session_store(session_store)
+
+    def set_busy_session_handler(self, handler) -> None:
+        super().set_busy_session_handler(handler)
+        for child in self._children:
+            child.set_busy_session_handler(handler)
+
+    def available_bots(
+        self,
+        *,
+        channel_id: str | None = None,
+        channel_policy: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        bots: list[dict[str, Any]] = []
+        policy = channel_policy or {}
+        roster = policy.get("agent_roster") if isinstance(policy.get("agent_roster"), dict) else {}
+        allowed_ids = {str(bot_id) for bot_id in roster.get("bot_ids") or [] if str(bot_id).strip()}
+        pinned_ids = {str(bot_id) for bot_id in roster.get("pinned_bot_ids") or [] if str(bot_id).strip()}
+        excluded_ids = {str(bot_id) for bot_id in roster.get("excluded_bot_ids") or [] if str(bot_id).strip()}
+        constrained_ids = allowed_ids | pinned_ids
+        for child in self._children:
+            bot_id = child._bot_user_id or child._configured_bot_id
+            username = child._bot_username or child._account_name
+            if not bot_id and not username:
+                continue
+            if bot_id in excluded_ids:
+                continue
+            if channel_id and constrained_ids and bot_id not in constrained_ids:
+                continue
+            profile = get_agent_profile(bot_id)
+            bots.append(
+                {
+                    "bot_id": bot_id,
+                    "username": username,
+                    "display_name": profile.get("display_name") or username,
+                    **profile,
+                }
+            )
+        return bots
+
+    def adapters_by_bot_id(self) -> dict[str, MattermostAdapter]:
+        adapters: dict[str, MattermostAdapter] = {}
+        for child in self._children:
+            bot_id = child._bot_user_id or child._configured_bot_id
+            if bot_id:
+                adapters[bot_id] = child
+        return adapters
+
+    async def connect(self) -> bool:
+        if not self._children:
+            logger.error("Mattermost: multi-account mode has no accounts with tokens")
+            return False
+
+        connected = 0
+        for child in self._children:
+            try:
+                if await child.connect():
+                    connected += 1
+                    if child._bot_user_id:
+                        self._by_bot_id[child._bot_user_id] = child
+            except Exception as exc:
+                logger.error("Mattermost: failed to connect child account: %s", exc)
+
+        if connected:
+            self._mark_connected()
+            logger.info("Mattermost: connected %d/%d accounts", connected, len(self._children))
+            return True
+        return False
+
+    async def disconnect(self) -> None:
+        await asyncio.gather(
+            *(child.disconnect() for child in self._children),
+            return_exceptions=True,
+        )
+        self._mark_disconnected()
+
+    def _select_child(self, metadata: Optional[Dict[str, Any]] = None) -> Optional[MattermostAdapter]:
+        metadata = metadata or {}
+        bot_id = metadata.get("bot_id")
+        if bot_id and bot_id in self._by_bot_id:
+            return self._by_bot_id[bot_id]
+        return self._children[0] if self._children else None
+
+    async def send(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        child = self._select_child(metadata)
+        if not child:
+            return SendResult(success=False, error="No Mattermost account connected")
+        result = await child.send(chat_id, content, reply_to=reply_to, metadata=metadata)
+        if result.success and result.message_id:
+            self._message_owner[result.message_id] = child
+        return result
+
+    async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
+        child = self._select_child()
+        if not child:
+            return {"name": chat_id, "type": "channel"}
+        return await child.get_chat_info(chat_id)
+
+    async def send_gm_review_card(self, chat_id: str, review: Dict[str, Any]) -> SendResult:
+        child = self._select_child({"bot_id": review.get("bot_id")})
+        if not child:
+            return SendResult(success=False, error="No Mattermost account connected")
+        return await child.send_gm_review_card(chat_id, review)
+
+    async def send_typing(
+        self, chat_id: str, metadata: Optional[Dict[str, Any]] = None
+    ) -> None:
+        child = self._select_child(metadata)
+        if child:
+            await child.send_typing(chat_id, metadata=metadata)
+
+    async def edit_message(
+        self, chat_id: str, message_id: str, content: str
+    ) -> SendResult:
+        owner = self._message_owner.get(message_id)
+        candidates: List[MattermostAdapter]
+        if owner:
+            candidates = [owner]
+        else:
+            candidates = list(self._children)
+
+        if not candidates:
+            return SendResult(success=False, error="No Mattermost account connected")
+
+        last_result: Optional[SendResult] = None
+        for child in candidates:
+            result = await child.edit_message(chat_id, message_id, content)
+            if result.success:
+                if result.message_id:
+                    self._message_owner[result.message_id] = child
+                self._message_owner[message_id] = child
+                return result
+            last_result = result
+
+        attempted = ", ".join(
+            f"@{child._bot_username or child._account_name}({child._bot_user_id})"
+            for child in candidates
+        )
+        logger.warning(
+            "Mattermost: edit-failed message=%s bots=[%s] error=%s",
+            message_id,
+            attempted,
+            last_result.error if last_result else "unknown",
+        )
+        return last_result or SendResult(success=False, error="Failed to edit post")

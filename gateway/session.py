@@ -83,6 +83,7 @@ class SessionSource:
     chat_topic: Optional[str] = None  # Channel topic/description (Discord, Slack)
     user_id_alt: Optional[str] = None  # Signal UUID (alternative to phone number)
     chat_id_alt: Optional[str] = None  # Signal group internal ID
+    bot_id: Optional[str] = None  # Platform bot/account ID for multi-account gateways
     
     @property
     def description(self) -> str:
@@ -102,6 +103,8 @@ class SessionSource:
         
         if self.thread_id:
             parts.append(f"thread: {self.thread_id}")
+        if self.bot_id:
+            parts.append(f"bot: {self.bot_id}")
         
         return ", ".join(parts)
     
@@ -120,6 +123,8 @@ class SessionSource:
             d["user_id_alt"] = self.user_id_alt
         if self.chat_id_alt:
             d["chat_id_alt"] = self.chat_id_alt
+        if self.bot_id:
+            d["bot_id"] = self.bot_id
         return d
     
     @classmethod
@@ -135,6 +140,7 @@ class SessionSource:
             chat_topic=data.get("chat_topic"),
             user_id_alt=data.get("user_id_alt"),
             chat_id_alt=data.get("chat_id_alt"),
+            bot_id=data.get("bot_id"),
         )
     
 
@@ -462,17 +468,23 @@ def build_session_key(
       - Without identifiers, messages fall back to one session per platform/chat_type.
     """
     platform = source.platform.value
+    bot_scope = f":{source.bot_id}:botmemv2" if source.bot_id else ""
+
     if source.chat_type == "dm":
         if source.chat_id:
             if source.thread_id:
-                return f"agent:main:{platform}:dm:{source.chat_id}:{source.thread_id}"
-            return f"agent:main:{platform}:dm:{source.chat_id}"
+                return f"agent:main:{platform}{bot_scope}:dm:{source.chat_id}:{source.thread_id}"
+            return f"agent:main:{platform}{bot_scope}:dm:{source.chat_id}"
         if source.thread_id:
-            return f"agent:main:{platform}:dm:{source.thread_id}"
-        return f"agent:main:{platform}:dm"
+            return f"agent:main:{platform}{bot_scope}:dm:{source.thread_id}"
+        return f"agent:main:{platform}{bot_scope}:dm"
 
     participant_id = source.user_id_alt or source.user_id
-    key_parts = ["agent:main", platform, source.chat_type]
+    key_parts = ["agent:main", platform]
+    if source.bot_id:
+        key_parts.append(str(source.bot_id))
+        key_parts.append("botmemv2")
+    key_parts.append(source.chat_type)
 
     if source.chat_id:
         key_parts.append(source.chat_id)

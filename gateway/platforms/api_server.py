@@ -514,6 +514,8 @@ class APIServerAdapter(BasePlatformAdapter):
         session_id: Optional[str] = None,
         stream_delta_callback=None,
         tool_progress_callback=None,
+        max_tokens: Optional[int] = None,
+        disable_tools: bool = False,
     ) -> Any:
         """
         Create an AIAgent instance using the gateway's runtime config.
@@ -529,9 +531,11 @@ class APIServerAdapter(BasePlatformAdapter):
 
         runtime_kwargs = _resolve_runtime_agent_kwargs()
         model = _resolve_gateway_model()
+        if max_tokens is not None:
+            runtime_kwargs["max_tokens"] = max_tokens
 
         user_config = _load_gateway_config()
-        enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
+        enabled_toolsets = [] if disable_tools else sorted(_get_platform_tools(user_config, "api_server"))
 
         max_iterations = int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
 
@@ -606,6 +610,9 @@ class APIServerAdapter(BasePlatformAdapter):
             )
 
         stream = body.get("stream", False)
+        raw_max_tokens = body.get("max_tokens", body.get("max_completion_tokens"))
+        max_tokens = raw_max_tokens if isinstance(raw_max_tokens, int) and raw_max_tokens > 0 else None
+        disable_tools = body.get("tool_choice") == "none"
 
         # Extract system message (becomes ephemeral system prompt layered ON TOP of core)
         system_prompt = None
@@ -746,6 +753,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 stream_delta_callback=_on_delta,
                 tool_progress_callback=_on_tool_progress,
                 agent_ref=agent_ref,
+                max_tokens=max_tokens,
+                disable_tools=disable_tools,
             ))
 
             return await self._write_sse_chat_completion(
@@ -755,11 +764,18 @@ class APIServerAdapter(BasePlatformAdapter):
 
         # Non-streaming: run the agent (with optional Idempotency-Key)
         async def _compute_completion():
+            if disable_tools and max_tokens and system_prompt and "Hermes smart-office skill" in system_prompt:
+                return await self._run_fast_llm_completion(
+                    messages=messages,
+                    max_tokens=max_tokens,
+                )
             return await self._run_agent(
                 user_message=user_message,
                 conversation_history=history,
                 ephemeral_system_prompt=system_prompt,
                 session_id=session_id,
+                max_tokens=max_tokens,
+                disable_tools=disable_tools,
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -1465,6 +1481,8 @@ class APIServerAdapter(BasePlatformAdapter):
         stream_delta_callback=None,
         tool_progress_callback=None,
         agent_ref: Optional[list] = None,
+        max_tokens: Optional[int] = None,
+        disable_tools: bool = False,
     ) -> tuple:
         """
         Create an agent and run a conversation in a thread executor.
@@ -1485,6 +1503,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 session_id=session_id,
                 stream_delta_callback=stream_delta_callback,
                 tool_progress_callback=tool_progress_callback,
+                max_tokens=max_tokens,
+                disable_tools=disable_tools,
             )
             if agent_ref is not None:
                 agent_ref[0] = agent
@@ -1499,6 +1519,39 @@ class APIServerAdapter(BasePlatformAdapter):
                 "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
             }
             return result, usage
+
+        return await loop.run_in_executor(None, _run)
+
+    async def _run_fast_llm_completion(
+        self,
+        messages: List[Dict[str, Any]],
+        max_tokens: int,
+    ) -> tuple:
+        """Run a stateless, no-tool completion for short structured API tasks."""
+        loop = asyncio.get_event_loop()
+
+        def _run():
+            from agent.auxiliary_client import call_llm
+            from gateway.run import _resolve_runtime_agent_kwargs, _resolve_gateway_model
+
+            runtime_kwargs = _resolve_runtime_agent_kwargs()
+            model = _resolve_gateway_model()
+            response = call_llm(
+                main_runtime=runtime_kwargs,
+                model=model,
+                messages=messages,
+                temperature=0,
+                max_tokens=max_tokens,
+                timeout=45,
+            )
+            final_response = response.choices[0].message.content
+            usage_obj = getattr(response, "usage", None)
+            usage = {
+                "input_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
+                "output_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
+                "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0),
+            }
+            return {"final_response": final_response}, usage
 
         return await loop.run_in_executor(None, _run)
 

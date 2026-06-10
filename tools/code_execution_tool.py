@@ -887,6 +887,21 @@ def _execute_remote(
 # Main entry point
 # ---------------------------------------------------------------------------
 
+def _resolve_local_execution_cwd(task_id: Optional[str], fallback: str) -> str:
+    """Return the cwd for local execute_code child processes."""
+    try:
+        from tools.terminal_tool import _get_env_config, _task_env_overrides
+
+        effective_task_id = task_id or "default"
+        overrides = _task_env_overrides.get(effective_task_id, {})
+        cwd = overrides.get("cwd") or _get_env_config().get("cwd") or fallback
+        if cwd and os.path.isdir(cwd):
+            return cwd
+    except Exception:
+        logger.debug("Could not resolve local execute_code cwd", exc_info=True)
+    return fallback
+
+
 def execute_code(
     code: str,
     task_id: Optional[str] = None,
@@ -1027,9 +1042,11 @@ def execute_code(
         if _profile_home:
             child_env["HOME"] = _profile_home
 
+        local_cwd = _resolve_local_execution_cwd(task_id, tmpdir)
+
         proc = subprocess.Popen(
-            [sys.executable, "script.py"],
-            cwd=tmpdir,
+            [sys.executable, os.path.join(tmpdir, "script.py")],
+            cwd=local_cwd,
             env=child_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

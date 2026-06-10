@@ -77,6 +77,79 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 # Resolve Hermes home directory (respects HERMES_HOME override)
 from hermes_constants import get_hermes_home
 from utils import atomic_yaml_write, is_truthy_value
+from gateway.agent_task_ledger import upsert_agent_task
+
+
+def _markdown_scalar(value: object) -> str:
+    text = str(value if value is not None else "").strip()
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def _markdown_from_json_value(value: object, *, level: int = 0) -> list[str]:
+    lines: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            label = _markdown_scalar(key)
+            if not label:
+                continue
+            if isinstance(item, dict):
+                lines.append(f"{'#' * min(level + 3, 6)} {label}")
+                lines.extend(_markdown_from_json_value(item, level=level + 1))
+            elif isinstance(item, list):
+                lines.append(f"**{label}**")
+                lines.extend(_markdown_from_json_value(item, level=level + 1))
+            else:
+                scalar = _markdown_scalar(item)
+                if scalar:
+                    lines.append(f"- **{label}**：{scalar}")
+            if lines and lines[-1] != "":
+                lines.append("")
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict):
+                nested = _markdown_from_json_value(item, level=level + 1)
+                if nested:
+                    first = nested[0]
+                    if first.startswith("- "):
+                        lines.append(first)
+                        lines.extend(nested[1:])
+                    else:
+                        lines.extend(nested)
+                continue
+            if isinstance(item, list):
+                lines.extend(_markdown_from_json_value(item, level=level + 1))
+                continue
+            scalar = _markdown_scalar(item)
+            if scalar:
+                lines.append(f"- {scalar}")
+    else:
+        scalar = _markdown_scalar(value)
+        if scalar:
+            lines.append(scalar)
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def _format_collaboration_response_for_thread(response: str) -> str:
+    text = (response or "").strip()
+    if not text or not text.startswith("{"):
+        return response
+    try:
+        payload = json.loads(text)
+    except (TypeError, json.JSONDecodeError):
+        return response
+    if not isinstance(payload, dict):
+        return response
+    content = payload.get("structured_conclusion") or payload.get("conclusion") or payload.get("result")
+    if content is None:
+        return response
+    title = _markdown_scalar(payload.get("role") or payload.get("agent") or "协作结论")
+    lines = [f"### {title}", ""]
+    lines.extend(_markdown_from_json_value(content))
+    formatted = "\n".join(line for line in lines if line is not None).strip()
+    return formatted or response
 _hermes_home = get_hermes_home()
 
 # Load environment variables from ~/.hermes/.env first.
@@ -335,6 +408,7 @@ def _resolve_runtime_agent_kwargs() -> dict:
         "base_url": runtime.get("base_url"),
         "provider": runtime.get("provider"),
         "api_mode": runtime.get("api_mode"),
+        "azure_api_version": runtime.get("azure_api_version"),
         "command": runtime.get("command"),
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool"),
@@ -447,7 +521,20 @@ def _resolve_gateway_model(config: dict | None = None) -> str:
     openai-codex.
     """
     cfg = config if config is not None else _load_gateway_config()
+    if config is not None and (not isinstance(cfg, dict) or "model" not in cfg):
+        cfg = _load_gateway_config()
     model_cfg = cfg.get("model", {})
+    env_model = (
+        os.getenv("HERMES_LLM_MODEL", "").strip()
+        or os.getenv("LLM_MODEL", "").strip()
+        or os.getenv("HERMES_LLM_LARGE_MODEL", "").strip()
+        or os.getenv("LLM_LARGE_MODEL", "").strip()
+        or os.getenv("AZURE_OPENAI_DEPLOYMENT", "").strip()
+        or os.getenv("MODELARTS_MODEL", "").strip()
+        or os.getenv("OPENROUTER_MODEL", "").strip()
+    )
+    if env_model:
+        return env_model
     if isinstance(model_cfg, str):
         return model_cfg
     elif isinstance(model_cfg, dict):
@@ -573,6 +660,7 @@ class GatewayRunner:
         self._running_agents: Dict[str, Any] = {}
         self._running_agents_ts: Dict[str, float] = {}  # start timestamp per session
         self._pending_messages: Dict[str, str] = {}  # Queued messages during interrupt
+        self._admin_stopped_sessions: Dict[str, float] = {}
 
         # Cache AIAgent instances per session to preserve prompt caching.
         # Without this, a new AIAgent is created per message, rebuilding the
@@ -697,6 +785,132 @@ class GatewayRunner:
 
     # -----------------------------------------------------------------
 
+    @staticmethod
+    def _memory_namespace_from_session_key(session_key: Optional[str]) -> Optional[str]:
+        if not session_key:
+            return None
+        parts = str(session_key).split(":")
+        for idx, part in enumerate(parts):
+            if part == "botmemv2" and idx > 0:
+                namespace = parts[idx - 1].strip()
+                return namespace or None
+        return None
+
+    @staticmethod
+    def _detect_explicit_memory_request(text: str) -> bool:
+        value = str(text or "").strip()
+        if not value:
+            return False
+        patterns = [
+            r"(?:帮我|请|麻烦)?记(?:住|一下|下来|到记忆)",
+            r"(?:保存|写入|加入).{0,8}(?:记忆|memory)",
+            r"\bremember\b",
+            r"\bsave (?:this|that).{0,40}\bmemory\b",
+        ]
+        return any(re.search(pattern, value, re.IGNORECASE) for pattern in patterns)
+
+    @staticmethod
+    def _clean_explicit_memory_content(text: str) -> str:
+        value = str(text or "")
+        value = re.sub(r"@\S+", " ", value)
+        value = re.sub(
+            r"(?:不用总结|不需要总结|只需回复已记住|只要回复已记住|仅回复已记住|只回复已记住)",
+            " ",
+            value,
+            flags=re.IGNORECASE,
+        )
+        value = re.sub(
+            r"(?:请|麻烦)?(?:帮我)?记(?:住|一下|下来|到记忆)[:：,，\s]*",
+            " ",
+            value,
+            flags=re.IGNORECASE,
+        )
+        value = re.sub(
+            r"(?:please\s+)?remember(?:\s+that)?[:：,，\s]*",
+            " ",
+            value,
+            flags=re.IGNORECASE,
+        )
+        value = re.sub(
+            r"(?:保存|写入|加入).{0,8}(?:记忆|memory)[:：,，\s]*",
+            " ",
+            value,
+            flags=re.IGNORECASE,
+        )
+        value = re.sub(r"\s+", " ", value).strip(" 。,，:：")
+        return value[:900]
+
+    @staticmethod
+    def _explicit_memory_target(content: str) -> str:
+        value = str(content or "")
+        if re.search(r"(我(?:的|喜欢|习惯|偏好|希望|常用|叫|叫做)|以后叫我|my preference|I prefer)", value, re.IGNORECASE):
+            return "user"
+        return "memory"
+
+    def _save_explicit_memory_request(
+        self,
+        *,
+        raw_text: str,
+        source: SessionSource,
+    ) -> Optional[dict]:
+        if not self._detect_explicit_memory_request(raw_text):
+            return None
+
+        content = self._clean_explicit_memory_content(raw_text)
+        if not content:
+            return None
+
+        namespace = getattr(source, "bot_id", None) or None
+        if not namespace:
+            return None
+
+        try:
+            from hermes_cli.config import load_config as _load_agent_config
+            from tools.memory_tool import MemoryStore
+
+            mem_config = (_load_agent_config() or {}).get("memory", {}) or {}
+            memory_enabled = bool(mem_config.get("memory_enabled", False))
+            user_profile_enabled = bool(mem_config.get("user_profile_enabled", False))
+            if not memory_enabled and not user_profile_enabled:
+                logger.info(
+                    "[Memory:Explicit] skipped; memory disabled namespace=%s",
+                    namespace,
+                )
+                return None
+
+            target = self._explicit_memory_target(content)
+            if target == "user" and not user_profile_enabled:
+                target = "memory"
+            if target == "memory" and not memory_enabled:
+                target = "user" if user_profile_enabled else "memory"
+
+            store = MemoryStore(
+                memory_char_limit=mem_config.get("memory_char_limit", 2200),
+                user_char_limit=mem_config.get("user_char_limit", 1375),
+                namespace=str(namespace),
+            )
+            store.load_from_disk()
+            entry = f"User explicitly asked to remember: {content}"
+            result = store.add(target, entry)
+            if result.get("success"):
+                logger.info(
+                    "[Memory:Explicit] saved target=%s namespace=%s chars=%s",
+                    target,
+                    namespace,
+                    len(entry),
+                )
+            else:
+                logger.warning(
+                    "[Memory:Explicit] failed target=%s namespace=%s error=%s",
+                    target,
+                    namespace,
+                    result.get("error"),
+                )
+            return {"target": target, "namespace": str(namespace), "content": content, "result": result}
+        except Exception as exc:
+            logger.warning("[Memory:Explicit] failed namespace=%s: %s", namespace, exc)
+            return None
+
     def _flush_memories_for_session(
         self,
         old_session_id: str,
@@ -725,14 +939,16 @@ class GatewayRunner:
             if not runtime_kwargs.get("api_key"):
                 return
 
+            memory_namespace = self._memory_namespace_from_session_key(session_key)
             tmp_agent = AIAgent(
                 **runtime_kwargs,
                 model=model,
                 max_iterations=8,
                 quiet_mode=True,
-                skip_memory=True,  # Flush agent — no memory provider
+                skip_memory=False,
                 enabled_toolsets=["memory", "skills"],
                 session_id=old_session_id,
+                memory_namespace=memory_namespace,
             )
             # Fully silence the flush agent — quiet_mode only suppresses init
             # messages; tool call output still leaks to the terminal through
@@ -751,7 +967,7 @@ class GatewayRunner:
             _current_memory = ""
             try:
                 from tools.memory_tool import get_memory_dir
-                _mem_dir = get_memory_dir()
+                _mem_dir = get_memory_dir(memory_namespace)
                 for fname, label in [
                     ("MEMORY.md", "MEMORY (your personal notes)"),
                     ("USER.md", "USER PROFILE (who the user is)"),
@@ -797,7 +1013,11 @@ class GatewayRunner:
                 user_message=flush_prompt,
                 conversation_history=msgs,
             )
-            logger.info("Pre-reset memory flush completed for session %s", old_session_id)
+            logger.info(
+                "Pre-reset memory flush completed for session %s namespace=%s",
+                old_session_id,
+                memory_namespace or "",
+            )
         except Exception as e:
             logger.debug("Pre-reset memory flush failed for session %s: %s", old_session_id, e)
 
@@ -931,6 +1151,7 @@ class GatewayRunner:
             "base_url": runtime_kwargs.get("base_url"),
             "provider": runtime_kwargs.get("provider"),
             "api_mode": runtime_kwargs.get("api_mode"),
+            "azure_api_version": runtime_kwargs.get("azure_api_version"),
             "command": runtime_kwargs.get("command"),
             "args": list(runtime_kwargs.get("args") or []),
             "credential_pool": runtime_kwargs.get("credential_pool"),
@@ -1024,6 +1245,36 @@ class GatewayRunner:
     def _running_agent_count(self) -> int:
         return len(self._running_agents)
 
+    def _active_agent_sessions_payload(self) -> List[Dict[str, Any]]:
+        sessions: List[Dict[str, Any]] = []
+        for session_key, agent in self._running_agents.items():
+            if self._is_admin_stopped(session_key):
+                continue
+            if agent is _AGENT_PENDING_SENTINEL:
+                state = "starting"
+            else:
+                state = "running"
+            item: Dict[str, Any] = {
+                "session_key": session_key,
+                "state": state,
+                "started_at": self._running_agents_ts.get(session_key),
+            }
+            parts = session_key.split(":")
+            try:
+                if len(parts) >= 6 and parts[0] == "agent" and parts[2] == "mattermost":
+                    item["bot_id"] = parts[3]
+                    idx = 5 if len(parts) > 4 and parts[4] == "botmemv2" else 4
+                    if len(parts) > idx:
+                        item["chat_type"] = parts[idx]
+                    if len(parts) > idx + 1:
+                        item["chat_id"] = parts[idx + 1]
+                    if len(parts) > idx + 2:
+                        item["thread_id"] = parts[idx + 2]
+            except Exception:
+                pass
+            sessions.append(item)
+        return sessions
+
     def _status_action_label(self) -> str:
         return "restart" if self._restart_requested else "shutdown"
 
@@ -1041,6 +1292,7 @@ class GatewayRunner:
                 exit_reason=exit_reason,
                 restart_requested=self._restart_requested,
                 active_agents=self._running_agent_count(),
+                active_agent_sessions=self._active_agent_sessions_payload(),
             )
         except Exception:
             pass
@@ -1742,9 +1994,393 @@ class GatewayRunner:
             )
         asyncio.create_task(self._platform_reconnect_watcher())
 
+        stop_task = asyncio.create_task(self._monitor_stop_requests_loop())
+        self._background_tasks.add(stop_task)
+        stop_task.add_done_callback(self._background_tasks.discard)
+
+        gm_task = asyncio.create_task(self._monitor_gm_approvals_loop())
+        self._background_tasks.add(gm_task)
+        gm_task.add_done_callback(self._background_tasks.discard)
+
+        gm_suggestion_task = asyncio.create_task(self._monitor_gm_suggestions_loop())
+        self._background_tasks.add(gm_suggestion_task)
+        gm_suggestion_task.add_done_callback(self._background_tasks.discard)
+
         logger.info("Press Ctrl+C to stop")
         
         return True
+
+    def _session_key_matches_stop_request(self, session_key: str, request: Dict[str, Any]) -> bool:
+        bot_id = str(request.get("bot_id") or "").strip()
+        chat_id = str(request.get("chat_id") or request.get("channel_id") or "").strip()
+        thread_id = str(request.get("thread_id") or "").strip()
+        if bot_id and f":{bot_id}:botmemv2:" not in session_key:
+            return False
+        if chat_id and f":{chat_id}" not in session_key:
+            return False
+        if thread_id and f":{thread_id}" not in session_key:
+            return False
+        return bool(bot_id or chat_id or thread_id)
+
+    def _parse_session_key_for_delivery(self, session_key: str) -> Dict[str, str]:
+        parts = session_key.split(":")
+        parsed: Dict[str, str] = {}
+        try:
+            if len(parts) >= 6 and parts[0] == "agent" and parts[2]:
+                parsed["platform"] = parts[2]
+                idx = 5 if len(parts) > 4 and parts[4] == "botmemv2" else 4
+                if len(parts) > idx:
+                    parsed["chat_type"] = parts[idx]
+                if len(parts) > idx + 1:
+                    parsed["chat_id"] = parts[idx + 1]
+                if len(parts) > idx + 2 and parsed.get("chat_type") == "dm":
+                    parsed["thread_id"] = parts[idx + 2]
+                elif len(parts) > idx + 3:
+                    # Channel thread keys are channel:<channel_id>:<root_id>:<participant>.
+                    parsed["thread_id"] = parts[idx + 2]
+        except Exception:
+            return {}
+        return parsed
+
+    def _mark_admin_stopped(self, session_key: str) -> None:
+        self._admin_stopped_sessions[session_key] = time.time()
+        cutoff = time.time() - 300
+        for key, ts in list(self._admin_stopped_sessions.items()):
+            if ts < cutoff:
+                self._admin_stopped_sessions.pop(key, None)
+
+    def _is_admin_stopped(self, session_key: str) -> bool:
+        ts = self._admin_stopped_sessions.get(session_key)
+        started_at = self._running_agents_ts.get(session_key)
+        if ts and started_at and started_at > ts:
+            self._admin_stopped_sessions.pop(session_key, None)
+            return False
+        return bool(ts and time.time() - ts < 300)
+
+    async def _interrupt_agents_for_stop_request(self, request: Dict[str, Any]) -> int:
+        reason = f"Terminated by admin user {request.get('requested_by') or 'unknown'}"
+        interrupted = 0
+        for session_key, agent in list(self._running_agents.items()):
+            if not self._session_key_matches_stop_request(session_key, request):
+                continue
+            try:
+                if agent is _AGENT_PENDING_SENTINEL:
+                    self._running_agents.pop(session_key, None)
+                    self._running_agents_ts.pop(session_key, None)
+                elif hasattr(agent, "interrupt"):
+                    agent.interrupt(reason)
+                self._mark_admin_stopped(session_key)
+                self.session_store.suspend_session(session_key)
+                interrupted += 1
+                logger.info("Admin stop request interrupted session %s", session_key[:40])
+            except Exception as exc:
+                logger.warning("Admin stop request failed for session %s: %s", session_key[:40], exc)
+        if interrupted:
+            self._update_runtime_status("running")
+        return interrupted
+
+    async def _monitor_stop_requests_loop(self, interval: float = 0.5) -> None:
+        from gateway.agent_registry import stop_requests_path
+
+        path = stop_requests_path()
+        processed_ids: set[str] = set()
+        while self._running:
+            try:
+                if path.exists():
+                    pending: list[dict[str, Any]] = []
+                    processed_lines: list[str] = []
+                    for line in path.read_text(encoding="utf-8").splitlines():
+                        try:
+                            request = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(request, dict):
+                            continue
+                        request_id = str(request.get("id") or "")
+                        if request_id and request_id in processed_ids:
+                            continue
+                        count = await self._interrupt_agents_for_stop_request(request)
+                        if count:
+                            if request_id:
+                                processed_ids.add(request_id)
+                            processed_lines.append(line)
+                        else:
+                            pending.append(request)
+                    if pending or processed_lines:
+                        with path.open("w", encoding="utf-8") as handle:
+                            for request in pending[-200:]:
+                                handle.write(json.dumps(request, ensure_ascii=False, sort_keys=True) + "\n")
+                    elif not pending:
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Stop request monitor error: %s", exc)
+            await asyncio.sleep(interval)
+
+    async def _run_gm_approval(self, approval: Dict[str, Any]) -> bool:
+        adapter = self.adapters.get(Platform.MATTERMOST)
+        if not adapter:
+            logger.warning("GM approval cannot run: Mattermost adapter is unavailable")
+            return False
+        channel_id = str(approval.get("source_channel_id") or "").strip()
+        bot_id = str(approval.get("bot_id") or "").strip()
+        text = str(approval.get("message") or "").strip()
+        if not channel_id or not bot_id or not text:
+            logger.warning("GM approval missing channel/bot/message: %s", approval)
+            return True
+        precomputed_response = str(approval.get("response") or "").strip()
+        raw_type = str(approval.get("source_channel_type") or "O")
+        chat_type = "dm" if raw_type == "D" else ("group" if raw_type in ("G", "P") else "channel")
+        source = SessionSource(
+            platform=Platform.MATTERMOST,
+            chat_id=channel_id,
+            chat_type=chat_type,
+            user_id=str(approval.get("request_user_id") or "gm-approved-user"),
+            user_name=str(approval.get("request_user_name") or "gm-approved-user"),
+            thread_id=str(approval.get("source_thread_id") or "") or None,
+            bot_id=bot_id,
+        )
+        event = MessageEvent(
+            text=text,
+            message_type=MessageType.TEXT,
+            source=source,
+            raw_message={"gm_approval": approval},
+            message_id=str(approval.get("source_post_id") or "") or None,
+            internal=True,
+        )
+        try:
+            await adapter.send(
+                channel_id,
+                f"🛡️ GM Agent 已批准 @{approval.get('bot_username') or bot_id} 回复。",
+                metadata={"bot_id": bot_id},
+            )
+        except Exception:
+            pass
+        if precomputed_response:
+            metadata: Dict[str, Any] = {"bot_id": bot_id}
+            if source.thread_id:
+                metadata["thread_id"] = source.thread_id
+            result = await adapter.send(
+                channel_id,
+                precomputed_response,
+                reply_to=str(approval.get("source_post_id") or "") or None,
+                metadata=metadata,
+            )
+            if not getattr(result, "success", False):
+                logger.warning(
+                    "GM approval %s precomputed response send failed: %s",
+                    approval.get("review_id") or approval.get("id"),
+                    getattr(result, "error", "unknown"),
+                )
+                return False
+            logger.info(
+                "GM approval %s delivered precomputed response to bot=%s channel=%s",
+                approval.get("review_id") or approval.get("id"),
+                bot_id,
+                channel_id,
+            )
+            return True
+        response = await self._handle_message(event)
+        if response:
+            metadata: Dict[str, Any] = {"bot_id": bot_id}
+            if source.thread_id:
+                metadata["thread_id"] = source.thread_id
+            result = await adapter.send(
+                channel_id,
+                response,
+                reply_to=str(approval.get("source_post_id") or "") or None,
+                metadata=metadata,
+            )
+            if not getattr(result, "success", False):
+                logger.warning(
+                    "GM approval %s response send failed: %s",
+                    approval.get("review_id") or approval.get("id"),
+                    getattr(result, "error", "unknown"),
+                )
+        logger.info(
+            "GM approval %s dispatched to bot=%s channel=%s",
+            approval.get("review_id") or approval.get("id"),
+            bot_id,
+            channel_id,
+        )
+        return True
+
+    async def _run_gm_suggestion(self, suggestion: Dict[str, Any]) -> bool:
+        adapter = self.adapters.get(Platform.MATTERMOST)
+        if not adapter:
+            logger.warning("GM suggestion cannot run: Mattermost adapter is unavailable")
+            return False
+        review_id = str(suggestion.get("review_id") or "").strip()
+        channel_id = str(suggestion.get("source_channel_id") or "").strip()
+        gm_channel_id = str(suggestion.get("gm_channel_id") or "").strip()
+        bot_id = str(suggestion.get("bot_id") or "").strip()
+        text = str(suggestion.get("message") or "").strip()
+        if not review_id or not channel_id or not gm_channel_id or not bot_id or not text:
+            logger.warning("GM suggestion missing required fields: %s", suggestion)
+            return True
+
+        raw_type = str(suggestion.get("source_channel_type") or "O")
+        chat_type = "dm" if raw_type == "D" else ("group" if raw_type in ("G", "P") else "channel")
+        source = SessionSource(
+            platform=Platform.MATTERMOST,
+            chat_id=channel_id,
+            chat_name=str(suggestion.get("source_channel_name") or ""),
+            chat_type=chat_type,
+            user_id=str(suggestion.get("request_user_id") or "gm-review-user"),
+            user_name=str(suggestion.get("request_user_name") or "gm-review-user"),
+            thread_id=str(suggestion.get("source_thread_id") or "") or None,
+            bot_id=bot_id,
+        )
+
+        session_entry = self.session_store.get_or_create_session(source)
+        context = build_session_context(source, self.config, session_entry)
+        tokens = self._set_session_env(context)
+        try:
+            context_prompt = build_session_context_prompt(context)
+            context_prompt += (
+                "\n\n[System note: Generate a draft reply for GM Agent approval. "
+                "Do not mention GM approval, do not ask the owner for permission, "
+                "and write exactly the message that should be posted if approved.]"
+            )
+            history = self.session_store.load_transcript(session_entry.session_id)
+            result = await self._run_agent(
+                message=text,
+                context_prompt=context_prompt,
+                history=history,
+                source=source,
+                session_id=f"gm_preview_{review_id}",
+                session_key=f"{session_entry.session_key}:gm-preview:{review_id}",
+                event_message_id=str(suggestion.get("source_post_id") or "") or None,
+                silent=True,
+            )
+            response = str((result or {}).get("final_response") or "").strip()
+            if not response:
+                response = "抱歉，Hermes 未能生成可审批的建议回复。"
+            from gateway.gm_requests import update_review_request
+
+            request = update_review_request(
+                review_id,
+                status="pending",
+                suggested_response=response,
+                suggestion_error="",
+            )
+            if not request:
+                logger.warning("GM suggestion review disappeared: %s", review_id)
+                return True
+            send_result = await adapter.send_gm_review_card(gm_channel_id, request)
+            if send_result.success and send_result.message_id:
+                update_review_request(
+                    review_id,
+                    gm_card_channel_id=gm_channel_id,
+                    gm_card_post_id=send_result.message_id,
+                )
+            logger.info("GM suggestion %s generated and review card sent", review_id)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            from gateway.gm_requests import update_review_request
+
+            request = update_review_request(
+                review_id,
+                status="pending",
+                suggested_response="",
+                suggestion_error=str(exc)[:500],
+            )
+            if request:
+                send_result = await adapter.send_gm_review_card(gm_channel_id, request)
+                if send_result.success and send_result.message_id:
+                    update_review_request(
+                        review_id,
+                        gm_card_channel_id=gm_channel_id,
+                        gm_card_post_id=send_result.message_id,
+                    )
+            logger.warning("GM suggestion %s failed: %s", review_id, exc)
+            return True
+        finally:
+            self._clear_session_env(tokens)
+
+    async def _monitor_gm_suggestions_loop(self, interval: float = 0.5) -> None:
+        from gateway.gm_requests import suggestions_path
+
+        path = suggestions_path()
+        processed_ids: set[str] = set()
+        while self._running:
+            try:
+                if path.exists():
+                    pending: list[dict[str, Any]] = []
+                    for line in path.read_text(encoding="utf-8").splitlines():
+                        try:
+                            suggestion = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(suggestion, dict):
+                            continue
+                        suggestion_id = str(suggestion.get("id") or "")
+                        if suggestion_id and suggestion_id in processed_ids:
+                            continue
+                        done = await self._run_gm_suggestion(suggestion)
+                        if done:
+                            if suggestion_id:
+                                processed_ids.add(suggestion_id)
+                        else:
+                            pending.append(suggestion)
+                    if pending:
+                        with path.open("w", encoding="utf-8") as handle:
+                            for suggestion in pending[-200:]:
+                                handle.write(json.dumps(suggestion, ensure_ascii=False, sort_keys=True) + "\n")
+                    else:
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("GM suggestion monitor error: %s", exc)
+            await asyncio.sleep(interval)
+
+    async def _monitor_gm_approvals_loop(self, interval: float = 0.5) -> None:
+        from gateway.gm_registry import approvals_path
+
+        path = approvals_path()
+        processed_ids: set[str] = set()
+        while self._running:
+            try:
+                if path.exists():
+                    pending: list[dict[str, Any]] = []
+                    for line in path.read_text(encoding="utf-8").splitlines():
+                        try:
+                            approval = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(approval, dict):
+                            continue
+                        approval_id = str(approval.get("id") or "")
+                        if approval_id and approval_id in processed_ids:
+                            continue
+                        done = await self._run_gm_approval(approval)
+                        if done:
+                            if approval_id:
+                                processed_ids.add(approval_id)
+                        else:
+                            pending.append(approval)
+                    if pending:
+                        with path.open("w", encoding="utf-8") as handle:
+                            for approval in pending[-200:]:
+                                handle.write(json.dumps(approval, ensure_ascii=False, sort_keys=True) + "\n")
+                    else:
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("GM approval monitor error: %s", exc)
+            await asyncio.sleep(interval)
     
     async def _session_expiry_watcher(self, interval: int = 300):
         """Background task that proactively flushes memories for expired sessions.
@@ -2219,10 +2855,16 @@ class GatewayRunner:
             return WeixinAdapter(config)
 
         elif platform == Platform.MATTERMOST:
-            from gateway.platforms.mattermost import MattermostAdapter, check_mattermost_requirements
-            if not check_mattermost_requirements():
-                logger.warning("Mattermost: MATTERMOST_TOKEN or MATTERMOST_URL not set, or aiohttp missing")
+            from gateway.platforms.mattermost import (
+                MattermostAdapter,
+                MultiMattermostAdapter,
+                check_mattermost_requirements,
+            )
+            if not check_mattermost_requirements(config):
+                logger.warning("Mattermost: no configured token/account or URL, or aiohttp missing")
                 return None
+            if getattr(config, "accounts", None):
+                return MultiMattermostAdapter(config)
             return MattermostAdapter(config)
 
         elif platform == Platform.MATRIX:
@@ -2279,6 +2921,59 @@ class GatewayRunner:
         user_id = source.user_id
         if not user_id:
             return False
+
+        # Per-channel ACL bypass: channels listed in MATTERMOST_OPEN_CHANNELS
+        # are treated as fully open — any member can talk to any bot. This
+        # mirrors the bypass in platforms/mattermost.py and is needed here
+        # because this higher-level authorization check runs *after* the
+        # platform-level filter and would otherwise re-deny the message.
+        if source.platform == Platform.MATTERMOST:
+            _open_env = os.getenv("MATTERMOST_OPEN_CHANNELS", "")
+            _open = {ch.strip() for ch in _open_env.split(",") if ch.strip()}
+            if getattr(source, "chat_id", None) in _open:
+                return True
+            try:
+                from gateway.channel_policy import get_channel_policy, has_channel_policy
+
+                if has_channel_policy(getattr(source, "chat_id", None) or ""):
+                    policy = get_channel_policy(getattr(source, "chat_id", None) or "")
+                    if policy.get("open_bot_access"):
+                        return True
+            except Exception as exc:
+                logger.debug("Mattermost channel policy authorization check failed: %s", exc)
+
+        if source.platform == Platform.MATTERMOST and getattr(source, "bot_id", None):
+            try:
+                mattermost_config = self.config.platforms.get(Platform.MATTERMOST)
+                matched_account = False
+                for account in getattr(mattermost_config, "accounts", []) or []:
+                    if not isinstance(account, dict):
+                        continue
+                    if str(account.get("bot_id") or "") != str(source.bot_id):
+                        continue
+                    matched_account = True
+                    allowed_values = []
+                    if account.get("allowed_user_id"):
+                        allowed_values.append(account.get("allowed_user_id"))
+                    configured_allowed = account.get("allowed_user_ids") or []
+                    if isinstance(configured_allowed, str):
+                        allowed_values.extend(
+                            item.strip() for item in configured_allowed.split(",") if item.strip()
+                        )
+                    else:
+                        allowed_values.extend(configured_allowed)
+                    if user_id in {str(value).strip() for value in allowed_values if str(value).strip()}:
+                        return True
+                if matched_account:
+                    from gateway.agent_registry import get_agent_policy
+
+                    policy = get_agent_policy(str(source.bot_id))
+                    if source.chat_type == "dm" and policy.get("allow_non_owner_dm", False):
+                        return True
+                    if source.chat_type != "dm" and policy.get("allow_non_owner_channel_invite", False):
+                        return True
+            except Exception as exc:
+                logger.debug("Mattermost account authorization check failed: %s", exc)
 
         platform_env_map = {
             Platform.TELEGRAM: "TELEGRAM_ALLOWED_USERS",
@@ -2548,6 +3243,7 @@ class GatewayRunner:
                     del self._running_agents[_quick_key]
                 # Mark session suspended so the next message starts fresh
                 # instead of resuming the stuck context (#7536).
+                self._mark_admin_stopped(_quick_key)
                 self.session_store.suspend_session(_quick_key)
                 logger.info("HARD STOP for session %s — suspended, session lock released", _quick_key[:20])
                 return "⚡ Force-stopped. The session is suspended — your next message will start fresh."
@@ -2924,6 +3620,7 @@ class GatewayRunner:
         # same session — corrupting the transcript.
         self._running_agents[_quick_key] = _AGENT_PENDING_SENTINEL
         self._running_agents_ts[_quick_key] = time.time()
+        self._update_runtime_status("draining" if self._draining else "running")
 
         try:
             return await self._handle_message_with_agent(event, source, _quick_key)
@@ -2935,6 +3632,7 @@ class GatewayRunner:
             if self._running_agents.get(_quick_key) is _AGENT_PENDING_SENTINEL:
                 del self._running_agents[_quick_key]
             self._running_agents_ts.pop(_quick_key, None)
+            self._update_runtime_status("draining" if self._draining else "running")
 
     async def _prepare_inbound_message_text(
         self,
@@ -3097,15 +3795,99 @@ class GatewayRunner:
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
         _msg_preview = (event.text or "")[:80].replace("\n", " ")
+        _event_metadata = getattr(event, "metadata", None) or {}
+        _event_visibility = str(_event_metadata.get("visibility") or "")
+        _event_trigger_kind = str(_event_metadata.get("trigger_kind") or "")
         logger.info(
-            "inbound message: platform=%s user=%s chat=%s msg=%r",
+            "inbound message: platform=%s user=%s chat=%s trigger=%s visibility=%s msg=%r",
             _platform_name, source.user_name or source.user_id or "unknown",
-            source.chat_id or "unknown", _msg_preview,
+            source.chat_id or "unknown", _event_trigger_kind or "-", _event_visibility or "-", _msg_preview,
         )
+        _agent_task_id = (_event_metadata.get("agent_task_id") or "")
+        _collaboration_task_id = (_event_metadata.get("collaboration_task_id") or "")
+        _subtask_id = (_event_metadata.get("subtask_id") or "")
+        _subtask_title = (_event_metadata.get("subtask_title") or "")
+        _assigned_instruction = (_event_metadata.get("assigned_instruction") or "")
+        _metadata_bot_username = (_event_metadata.get("bot_username") or "")
+
+        def _agent_error_reason(error: object) -> str:
+            text = str(error or "")
+            lowered = text.lower()
+            if (
+                "responsibleaipolicyviolation" in lowered
+                or "content_filter" in lowered
+                or "content filter" in lowered
+                or "content management policy" in lowered
+                or "filtered due to the prompt" in lowered
+            ):
+                return "content_filter_blocked"
+            return text[:240] if text else "agent_failed"
+
+        def _mark_agent_task(
+            status: str,
+            reason: str = "",
+            *,
+            current_step: str = "",
+            output_preview: str = "",
+            artifact_refs: list[str] | None = None,
+        ) -> None:
+            if not _agent_task_id:
+                return
+            try:
+                upsert_agent_task(
+                    task_id=_agent_task_id,
+                    post_id=event.message_id or "",
+                    channel_id=source.chat_id or "",
+                    thread_id=source.thread_id or "",
+                    bot_id=getattr(source, "bot_id", "") or "",
+                    bot_username="",
+                    status=status,
+                    reason=reason,
+                    sender_id=source.user_id or "",
+                    sender_name=source.user_name or "",
+                    message_preview=event.text or "",
+                    collaboration_task_id=_collaboration_task_id,
+                    subtask_id=_subtask_id,
+                    subtask_title=_subtask_title,
+                    assigned_instruction=_assigned_instruction,
+                    current_step=current_step,
+                    output_preview=output_preview,
+                    artifact_refs=artifact_refs,
+                    visibility=_event_visibility or ("internal" if _collaboration_task_id else ""),
+                    trigger_kind=_event_trigger_kind or ("collaboration_dispatch" if _collaboration_task_id else ""),
+                )
+            except Exception as exc:
+                logger.debug("Failed to update Agent task ledger: %s", exc)
+            if _collaboration_task_id and _event_trigger_kind != "collaboration_finalizer":
+                try:
+                    from gateway.collaboration_task_store import update_subtask
+
+                    update_subtask(
+                        task_id=_collaboration_task_id,
+                        bot_id=getattr(source, "bot_id", "") or "",
+                        status=status,
+                        current_step=current_step or status,
+                        output_preview=output_preview,
+                        artifact_refs=artifact_refs,
+                    )
+                except Exception as exc:
+                    logger.debug("Failed to update collaboration subtask: %s", exc)
 
         # Get or create session
         session_entry = self.session_store.get_or_create_session(source)
         session_key = session_entry.session_key
+        # Trace: session keying. Lets the operator (or the log dashboard)
+        # see exactly which (bot_id, chat_id, user_id, thread_id) tuple
+        # collapsed into which session_key and which memory_namespace.
+        logger.info(
+            "session keying: key=%s memory_ns=%s bot_id=%s chat_id=%s thread_id=%s sender_user_id=%s",
+            session_key,
+            getattr(source, "bot_id", None),
+            getattr(source, "bot_id", None),
+            getattr(source, "chat_id", None),
+            getattr(source, "thread_id", None),
+            getattr(source, "user_id", None),
+        )
         
         # Emit session:start for new or auto-reset sessions
         _is_new_session = (
@@ -3138,6 +3920,27 @@ class GatewayRunner:
 
         # Build the context prompt to inject
         context_prompt = build_session_context_prompt(context, redact_pii=_redact_pii)
+        if getattr(source, "bot_id", None):
+            try:
+                from gateway.bot_workspace import build_workspace_prompt_for_source
+
+                workspace_prompt_text = build_workspace_prompt_for_source(
+                    source,
+                    collaboration_task_id=_collaboration_task_id,
+                )
+                if workspace_prompt_text:
+                    context_prompt = f"{context_prompt}\n\n{workspace_prompt_text}"
+            except Exception as exc:
+                logger.debug("Failed to inject workspace prompt: %s", exc)
+        if _collaboration_task_id:
+            try:
+                from gateway.collaboration_task_store import get_shared_memory_prompt
+
+                shared_prompt = get_shared_memory_prompt(_collaboration_task_id)
+                if shared_prompt:
+                    context_prompt = f"{context_prompt}\n\n{shared_prompt}"
+            except Exception as exc:
+                logger.debug("Failed to inject collaboration shared memory: %s", exc)
         
         # If the previous session expired and was auto-reset, prepend a notice
         # so the agent knows this is a fresh conversation (not an intentional /reset).
@@ -3483,7 +4286,7 @@ class GatewayRunner:
                         )
 
         # First-message onboarding -- only on the very first interaction ever
-        if not history and not self.session_store.has_any_sessions():
+        if not _collaboration_task_id and not history and not self.session_store.has_any_sessions():
             context_prompt += (
                 "\n\n[System note: This is the user's very first message ever. "
                 "Briefly introduce yourself and mention that /help shows available commands. "
@@ -3492,7 +4295,13 @@ class GatewayRunner:
         
         # One-time prompt if no home channel is set for this platform
         # Skip for webhooks - they deliver directly to configured targets (github_comment, etc.)
-        if not history and source.platform and source.platform != Platform.LOCAL and source.platform != Platform.WEBHOOK:
+        if (
+            not _collaboration_task_id
+            and not history
+            and source.platform
+            and source.platform != Platform.LOCAL
+            and source.platform != Platform.WEBHOOK
+        ):
             platform_name = source.platform.value
             env_key = f"{platform_name.upper()}_HOME_CHANNEL"
             if not os.getenv(env_key):
@@ -3539,6 +4348,40 @@ class GatewayRunner:
         )
         if message_text is None:
             return
+        explicit_memory = self._save_explicit_memory_request(
+            raw_text=getattr(event, "text", "") or message_text,
+            source=source,
+        )
+        if explicit_memory and (explicit_memory.get("result") or {}).get("success"):
+            context_prompt += (
+                "\n\n[System note: The user's explicit memory request was saved "
+                f"to this bot's Hermes {explicit_memory.get('target')} store before "
+                "this turn. Acknowledge it briefly if appropriate; do not repeat the "
+                "stored content unless the user asks.]"
+            )
+
+        if (
+            source.platform == Platform.MATTERMOST
+            and getattr(source, "thread_id", None)
+            and re.search(r"\b(?:files|exports|tasks)/[^\s，。；;]+", message_text or "")
+            and len(history) > 8
+        ):
+            original_history_len = len(history)
+            history = history[-8:]
+            context_prompt += (
+                "\n\n[Workspace thread context minimization]\n"
+                "This is a Mattermost Thread workspace task. Use the current user request, "
+                "the workspace paths in that request, and the bound Channel/Thread workspace. "
+                "Older transcript messages were omitted to reduce irrelevant or unsafe context.\n"
+                "[End workspace thread context minimization]"
+            )
+            logger.info(
+                "workspace thread context minimized: session=%s history=%s->%s thread=%s",
+                session_entry.session_id,
+                original_history_len,
+                len(history),
+                getattr(source, "thread_id", "") or "",
+            )
 
         try:
             # Emit agent:start hook
@@ -3549,6 +4392,7 @@ class GatewayRunner:
                 "message": message_text[:500],
             }
             await self.hooks.emit("agent:start", hook_ctx)
+            _mark_agent_task("running")
 
             # Run the agent
             agent_result = await self._run_agent(
@@ -3559,6 +4403,12 @@ class GatewayRunner:
                 session_id=session_entry.session_id,
                 session_key=session_key,
                 event_message_id=event.message_id,
+                agent_task_id=_agent_task_id,
+                collaboration_task_id=_collaboration_task_id,
+                subtask_title=_subtask_title,
+                event_visibility=_event_visibility,
+                event_trigger_kind=_event_trigger_kind,
+                suppress_public_response=bool(_event_metadata.get("suppress_public_response")),
             )
 
             # Stop persistent typing indicator now that the agent is done
@@ -3569,8 +4419,44 @@ class GatewayRunner:
             except Exception:
                 pass
 
+            if self._is_admin_stopped(session_key):
+                logger.info(
+                    "Suppressing response for admin-stopped session %s",
+                    session_key[:40],
+                )
+                return None
+
             response = agent_result.get("final_response") or ""
             agent_messages = agent_result.get("messages", [])
+            if _collaboration_task_id and response:
+                response = _format_collaboration_response_for_thread(response)
+            if agent_result.get("failed"):
+                _mark_agent_task("failed", _agent_error_reason(agent_result.get("error") or "agent_failed"))
+            else:
+                artifact_refs = None
+                if _collaboration_task_id and response:
+                    try:
+                        from gateway.collaboration_task_store import append_shared_artifact
+
+                        artifact = append_shared_artifact(
+                            task_id=_collaboration_task_id,
+                            bot_id=getattr(source, "bot_id", "") or "",
+                            bot_username=_metadata_bot_username,
+                            content=response,
+                        )
+                        if artifact:
+                            artifact_refs = [str(artifact.get("artifact_id") or "")]
+                    except Exception as exc:
+                        logger.debug("Failed to append collaboration artifact: %s", exc)
+                if _collaboration_task_id and not bool(_event_metadata.get("suppress_public_response")):
+                    _mark_agent_task(
+                        "response_ready",
+                        current_step="response_ready",
+                        output_preview=response,
+                        artifact_refs=artifact_refs,
+                    )
+                else:
+                    _mark_agent_task("replied", current_step="replied", output_preview=response, artifact_refs=artifact_refs)
             _response_time = time.time() - _msg_start_time
             _api_calls = agent_result.get("api_calls", 0)
             _resp_len = len(response)
@@ -3584,6 +4470,13 @@ class GatewayRunner:
             if not response and agent_result.get("failed"):
                 error_detail = agent_result.get("error", "unknown error")
                 error_str = str(error_detail).lower()
+                if _agent_error_reason(error_detail) == "content_filter_blocked":
+                    response = (
+                        "⚠️ Azure content filter blocked this Thread context. "
+                        "I minimized the workspace context for future retries; please retry with a narrower, neutral request."
+                    )
+                    _mark_agent_task("failed", "content_filter_blocked", current_step="content_filter_blocked")
+                    error_str = ""
 
                 # Detect context-overflow failures and give specific guidance.
                 # Generic 400 "Error" from Anthropic with large sessions is the
@@ -3596,7 +4489,9 @@ class GatewayRunner:
                     and len(history) > 50
                 )
 
-                if _is_ctx_fail:
+                if response:
+                    pass
+                elif _is_ctx_fail:
                     response = (
                         "⚠️ Session too large for the model's context window.\n"
                         "Use /compact to compress the conversation, or "
@@ -3793,6 +4688,7 @@ class GatewayRunner:
             return response
             
         except Exception as e:
+            _mark_agent_task("failed", _agent_error_reason(e) or type(e).__name__)
             # Stop typing indicator on error too
             try:
                 _err_adapter = self.adapters.get(source.platform)
@@ -5308,7 +6204,12 @@ class GatewayRunner:
             logger.warning("No adapter for platform %s in background task %s", source.platform, task_id)
             return
 
-        _thread_metadata = {"thread_id": source.thread_id} if source.thread_id else None
+        _thread_metadata = {}
+        if source.thread_id:
+            _thread_metadata["thread_id"] = source.thread_id
+        if getattr(source, "bot_id", None):
+            _thread_metadata["bot_id"] = source.bot_id
+        _thread_metadata = _thread_metadata or None
 
         try:
             user_config = _load_gateway_config()
@@ -7346,6 +8247,60 @@ class GatewayRunner:
         )
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
+    @staticmethod
+    def _build_live_memory_ephemeral_prompt(memory_namespace: Optional[str]) -> str:
+        """Return a per-turn live memory snapshot for cached gateway agents.
+
+        AIAgent intentionally freezes MEMORY.md into the stored system prompt
+        for prefix-cache stability. Gateway sessions can span multiple channels,
+        so another channel may write memory after this session's prompt was
+        frozen. This ephemeral block lets the current turn see the latest
+        on-disk memory without rewriting old session records.
+        """
+        try:
+            from hermes_cli.config import load_config as _load_agent_config
+            from tools.memory_tool import MemoryStore
+        except Exception:
+            return ""
+
+        try:
+            mem_config = (_load_agent_config() or {}).get("memory", {}) or {}
+            memory_enabled = bool(mem_config.get("memory_enabled", False))
+            user_profile_enabled = bool(mem_config.get("user_profile_enabled", False))
+            if not memory_enabled and not user_profile_enabled:
+                return ""
+
+            store = MemoryStore(
+                memory_char_limit=mem_config.get("memory_char_limit", 2200),
+                user_char_limit=mem_config.get("user_char_limit", 1375),
+                namespace=memory_namespace,
+            )
+            store.load_from_disk()
+
+            blocks: list[str] = []
+            if memory_enabled:
+                mem_block = store.format_for_system_prompt("memory")
+                if mem_block:
+                    blocks.append(mem_block)
+            if user_profile_enabled:
+                user_block = store.format_for_system_prompt("user")
+                if user_block:
+                    blocks.append(user_block)
+            if not blocks:
+                return ""
+
+            return (
+                "# Live Memory Snapshot\n\n"
+                "The following MEMORY/USER PROFILE content was read from disk "
+                "at the start of this turn. It is fresher than, and overrides, "
+                "any older MEMORY or USER PROFILE block that may exist in the "
+                "cached session system prompt.\n\n"
+                + "\n\n".join(blocks)
+            )
+        except Exception:
+            logger.debug("Could not build live memory snapshot", exc_info=True)
+            return ""
+
     def _apply_session_model_override(
         self, session_key: str, model: str, runtime_kwargs: dict
     ) -> tuple:
@@ -7389,6 +8344,13 @@ class GatewayRunner:
         session_key: str = None,
         _interrupt_depth: int = 0,
         event_message_id: Optional[str] = None,
+        silent: bool = False,
+        agent_task_id: str = "",
+        collaboration_task_id: str = "",
+        subtask_title: str = "",
+        event_visibility: str = "",
+        event_trigger_kind: str = "",
+        suppress_public_response: bool = False,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -7404,6 +8366,33 @@ class GatewayRunner:
         """
         from run_agent import AIAgent
         import queue
+
+        workspace_override_task_id = ""
+        workspace_version_before = None
+        workspace_version_root = ""
+        workspace_version_scope = ""
+        workspace_version_id = ""
+        if getattr(source, "bot_id", None):
+            try:
+                from gateway.bot_workspace import bind_workspace_for_turn
+                from gateway.workspace_versions import snapshot_workspace
+
+                workspace_paths = bind_workspace_for_turn(
+                    source,
+                    session_id,
+                    collaboration_task_id=collaboration_task_id,
+                )
+                workspace_root = workspace_paths.get("root") if workspace_paths else ""
+                if workspace_root:
+                    workspace_override_task_id = session_id
+                    workspace_version_root = workspace_root
+                    workspace_version_scope = workspace_paths.get("scope") or "bot"
+                    workspace_version_id = (
+                        getattr(source, "chat_id", "") if workspace_version_scope == "channel" else getattr(source, "bot_id", "")
+                    ) or ""
+                    workspace_version_before = snapshot_workspace(workspace_root)
+            except Exception as exc:
+                logger.debug("Failed to register workspace tool cwd: %s", exc)
         
         user_config = _load_gateway_config()
         platform_key = _platform_config_key(source.platform)
@@ -7438,12 +8427,23 @@ class GatewayRunner:
         # Disable tool progress for webhooks - they don't support message editing,
         # so each progress line would be sent as a separate message.
         from gateway.config import Platform
-        tool_progress_enabled = progress_mode != "off" and source.platform != Platform.WEBHOOK
+        _is_collaboration_turn = bool(
+            collaboration_task_id
+            or event_trigger_kind in {"collaboration_dispatch", "collaboration_finalizer"}
+        )
+        tool_progress_enabled = (
+            progress_mode != "off"
+            and source.platform != Platform.WEBHOOK
+            and not silent
+            and not suppress_public_response
+            and not _is_collaboration_turn
+        )
         # Natural assistant status messages are intentionally independent from
         # tool progress and token streaming. Users can keep tool_progress quiet
         # in chat platforms while opting into concise mid-turn updates.
         interim_assistant_messages_enabled = (
             source.platform != Platform.WEBHOOK
+            and not silent
             and is_truthy_value(
                 display_config.get("interim_assistant_messages"),
                 default=True,
@@ -7455,9 +8455,49 @@ class GatewayRunner:
         last_tool = [None]  # Mutable container for tracking in closure
         last_progress_msg = [None]  # Track last message for dedup
         repeat_count = [0]  # How many times the same message repeated
+
+        def _mark_run_task(status: str, *, current_step: str = "", output_preview: str = "") -> None:
+            if not agent_task_id:
+                return
+            try:
+                upsert_agent_task(
+                    task_id=agent_task_id,
+                    post_id=event_message_id or "",
+                    channel_id=source.chat_id or "",
+                    thread_id=source.thread_id or "",
+                    bot_id=getattr(source, "bot_id", "") or "",
+                    bot_username="",
+                    status=status,
+                    current_step=current_step,
+                    output_preview=output_preview,
+                    collaboration_task_id=collaboration_task_id,
+                    subtask_title=subtask_title,
+                    visibility=event_visibility or ("internal" if collaboration_task_id else ""),
+                    trigger_kind=event_trigger_kind or ("collaboration_dispatch" if collaboration_task_id else ""),
+                    sender_id=source.user_id or "",
+                    sender_name=source.user_name or "",
+                    message_preview=message or "",
+                )
+            except Exception as exc:
+                logger.debug("Failed to update Agent task progress: %s", exc)
+            if collaboration_task_id and event_trigger_kind != "collaboration_finalizer":
+                try:
+                    from gateway.collaboration_task_store import update_subtask
+
+                    update_subtask(
+                        task_id=collaboration_task_id,
+                        bot_id=getattr(source, "bot_id", "") or "",
+                        status=status,
+                        current_step=current_step or status,
+                        output_preview=output_preview,
+                    )
+                except Exception as exc:
+                    logger.debug("Failed to update collaboration progress: %s", exc)
         
         def progress_callback(event_type: str, tool_name: str = None, preview: str = None, args: dict = None, **kwargs):
             """Callback invoked by agent on tool lifecycle events."""
+            if event_type == "tool.started":
+                _mark_run_task("tool_running", current_step=tool_name or "tool")
             if not progress_queue:
                 return
 
@@ -7533,7 +8573,14 @@ class GatewayRunner:
             _progress_thread_id = source.thread_id or event_message_id
         else:
             _progress_thread_id = source.thread_id
-        _progress_metadata = {"thread_id": _progress_thread_id} if _progress_thread_id else None
+        _progress_metadata = {}
+        if _progress_thread_id:
+            _progress_metadata["thread_id"] = _progress_thread_id
+        if getattr(source, "bot_id", None):
+            _progress_metadata["bot_id"] = source.bot_id
+        if source.platform == Platform.MATTERMOST:
+            _progress_metadata["props"] = {"hermes_progress": "true"}
+        _progress_metadata = _progress_metadata or None
 
         async def send_progress_messages():
             if not progress_queue:
@@ -7555,99 +8602,122 @@ class GatewayRunner:
                         break
                 return
 
-            progress_lines = []      # Accumulated tool lines
-            progress_msg_id = None   # ID of the progress message to edit
-            can_edit = True          # False once an edit fails (platform doesn't support it)
-            _last_edit_ts = 0.0      # Throttle edits to avoid Telegram flood control
-            _PROGRESS_EDIT_INTERVAL = 1.5  # Minimum seconds between edits
+            progress_text = ""
+            progress_history: list[str] = []
+            progress_msg_id = None
+            can_edit = True
+            _last_edit_ts = 0.0      # throttle between edit/post API calls
+            _PROGRESS_EDIT_INTERVAL = (
+                0.35 if source.platform == Platform.MATTERMOST else 1.5
+            )
+
+            def _record_progress(raw) -> str:
+                if (
+                    isinstance(raw, tuple)
+                    and len(raw) == 3
+                    and raw[0] == "__dedup__"
+                ):
+                    _base_msg, count = raw[1], raw[2]
+                    line = f"{_base_msg} (×{count + 1})"
+                    if progress_history:
+                        progress_history[-1] = line
+                    else:
+                        progress_history.append(line)
+                    return line
+
+                line = str(raw)
+                if not progress_history or progress_history[-1] != line:
+                    progress_history.append(line)
+                return line
+
+            def _format_progress_message(final: bool = False) -> str:
+                latest = progress_history[-1] if progress_history else progress_text
+                if source.platform != Platform.MATTERMOST or len(progress_history) <= 1:
+                    return latest
+
+                body = "\n".join(
+                    f"{idx}. {line}"
+                    for idx, line in enumerate(progress_history, start=1)
+                )
+                state = "done" if final else "running"
+                return f"{latest}\n\n<!-- hermes-progress:{state} -->\n{body}"
 
             while True:
                 try:
-                    raw = progress_queue.get_nowait()
+                    batch = []
+                    while True:
+                        try:
+                            batch.append(progress_queue.get_nowait())
+                        except queue.Empty:
+                            break
 
-                    # Handle dedup messages: update last line with repeat counter
-                    if isinstance(raw, tuple) and len(raw) == 3 and raw[0] == "__dedup__":
-                        _, base_msg, count = raw
-                        if progress_lines:
-                            progress_lines[-1] = f"{base_msg} (×{count + 1})"
-                        msg = progress_lines[-1] if progress_lines else base_msg
-                    else:
-                        msg = raw
-                        progress_lines.append(msg)
+                    if not batch:
+                        await asyncio.sleep(0.3)
+                        continue
 
-                    # Throttle edits: batch rapid tool updates into fewer
-                    # API calls to avoid hitting Telegram flood control.
-                    # (grammY auto-retry pattern: proactively rate-limit
-                    # instead of reacting to 429s.)
+                    for raw in batch:
+                        progress_text = _record_progress(raw)
+
+                    msg = _format_progress_message(final=False)
+
                     _now = time.monotonic()
                     _remaining = _PROGRESS_EDIT_INTERVAL - (_now - _last_edit_ts)
                     if _remaining > 0:
-                        # Wait out the throttle interval, then loop back to
-                        # drain any additional queued messages before sending
-                        # a single batched edit.
                         await asyncio.sleep(_remaining)
-                        continue
 
                     if can_edit and progress_msg_id is not None:
-                        # Try to edit the existing progress message
-                        full_text = "\n".join(progress_lines)
                         result = await adapter.edit_message(
                             chat_id=source.chat_id,
                             message_id=progress_msg_id,
-                            content=full_text,
+                            content=msg,
                         )
                         if not result.success:
                             _err = (getattr(result, "error", "") or "").lower()
                             if "flood" in _err or "retry after" in _err:
-                                # Flood control hit — disable further edits,
-                                # switch to sending new messages only for
-                                # important updates.  Don't block 23s.
                                 logger.info(
                                     "[%s] Progress edits disabled due to flood control",
                                     adapter.name,
                                 )
-                            can_edit = False
-                            await adapter.send(chat_id=source.chat_id, content=msg, metadata=_progress_metadata)
+                                can_edit = False
+                            elif source.platform == Platform.MATTERMOST:
+                                logger.warning(
+                                    "[%s] Progress edit failed; keeping existing Mattermost progress post to avoid stacked updates: %s",
+                                    adapter.name,
+                                    getattr(result, "error", "") or "unknown error",
+                                )
+                            else:
+                                can_edit = False
+                                await adapter.send(
+                                    chat_id=source.chat_id,
+                                    content=msg,
+                                    metadata=_progress_metadata,
+                                )
                     else:
-                        if can_edit:
-                            # First tool: send all accumulated text as new message
-                            full_text = "\n".join(progress_lines)
-                            result = await adapter.send(chat_id=source.chat_id, content=full_text, metadata=_progress_metadata)
-                        else:
-                            # Editing unsupported: send just this line
-                            result = await adapter.send(chat_id=source.chat_id, content=msg, metadata=_progress_metadata)
+                        result = await adapter.send(
+                            chat_id=source.chat_id,
+                            content=msg,
+                            metadata=_progress_metadata,
+                        )
                         if result.success and result.message_id:
                             progress_msg_id = result.message_id
 
                     _last_edit_ts = time.monotonic()
 
-                    # Restore typing indicator
                     await asyncio.sleep(0.3)
                     await adapter.send_typing(source.chat_id, metadata=_progress_metadata)
 
-                except queue.Empty:
-                    await asyncio.sleep(0.3)
                 except asyncio.CancelledError:
-                    # Drain remaining queued messages
                     while not progress_queue.empty():
                         try:
-                            raw = progress_queue.get_nowait()
-                            if isinstance(raw, tuple) and len(raw) == 3 and raw[0] == "__dedup__":
-                                _, base_msg, count = raw
-                                if progress_lines:
-                                    progress_lines[-1] = f"{base_msg} (×{count + 1})"
-                            else:
-                                progress_lines.append(raw)
+                            progress_text = _record_progress(progress_queue.get_nowait())
                         except Exception:
                             break
-                    # Final edit with all remaining tools (only if editing works)
-                    if can_edit and progress_lines and progress_msg_id:
-                        full_text = "\n".join(progress_lines)
+                    if can_edit and progress_text and progress_msg_id:
                         try:
                             await adapter.edit_message(
                                 chat_id=source.chat_id,
                                 message_id=progress_msg_id,
-                                content=full_text,
+                                content=_format_progress_message(final=True),
                             )
                         except Exception:
                             pass
@@ -7694,10 +8764,18 @@ class GatewayRunner:
         # Bridge sync status_callback → async adapter.send for context pressure
         _status_adapter = self.adapters.get(source.platform)
         _status_chat_id = source.chat_id
-        _status_thread_metadata = {"thread_id": _progress_thread_id} if _progress_thread_id else None
+        _status_thread_metadata = {}
+        if _progress_thread_id:
+            _status_thread_metadata["thread_id"] = _progress_thread_id
+        if getattr(source, "bot_id", None):
+            _status_thread_metadata["bot_id"] = source.bot_id
+        _status_thread_metadata = _status_thread_metadata or None
 
         def _status_callback_sync(event_type: str, message: str) -> None:
             if not _status_adapter:
+                return
+            if session_key and self._is_admin_stopped(session_key):
+                logger.info("Suppressing status callback for admin-stopped session %s", session_key[:40])
                 return
             try:
                 asyncio.run_coroutine_threadsafe(
@@ -7735,6 +8813,11 @@ class GatewayRunner:
             combined_ephemeral = context_prompt or ""
             if self._ephemeral_system_prompt:
                 combined_ephemeral = (combined_ephemeral + "\n\n" + self._ephemeral_system_prompt).strip()
+            live_memory_prompt = self._build_live_memory_ephemeral_prompt(
+                getattr(source, "bot_id", None)
+            )
+            if live_memory_prompt:
+                combined_ephemeral = (combined_ephemeral + "\n\n" + live_memory_prompt).strip()
 
             # Re-read .env and config for fresh credentials (gateway is long-lived,
             # keys may change without restart).
@@ -7787,6 +8870,8 @@ class GatewayRunner:
                 if _plat_streaming is None
                 else bool(_plat_streaming)
             )
+            if silent:
+                _streaming_enabled = False
             _want_stream_deltas = _streaming_enabled
             _want_interim_messages = interim_assistant_messages_enabled
             _want_interim_consumer = _want_interim_messages
@@ -7812,7 +8897,14 @@ class GatewayRunner:
                             adapter=_adapter,
                             chat_id=source.chat_id,
                             config=_consumer_cfg,
-                            metadata={"thread_id": _progress_thread_id} if _progress_thread_id else None,
+                            metadata={
+                                key: value
+                                for key, value in {
+                                    "thread_id": _progress_thread_id,
+                                    "bot_id": getattr(source, "bot_id", None),
+                                }.items()
+                                if value
+                            } or None,
                         )
                         if _want_stream_deltas:
                             _stream_delta_cb = _stream_consumer.on_delta
@@ -7820,21 +8912,46 @@ class GatewayRunner:
                 except Exception as _sc_err:
                     logger.debug("Could not set up stream consumer: %s", _sc_err)
 
+            def _queue_interim_progress(text: str) -> bool:
+                if source.platform != Platform.MATTERMOST or not progress_queue:
+                    return False
+                clean = str(text or "").strip()
+                if not clean:
+                    return False
+                clean = re.sub(r"\s+", " ", clean)
+                if len(clean) > 220:
+                    clean = clean[:217] + "..."
+                progress_queue.put(f"💭 {clean}")
+                return True
+
             def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
-                if _stream_consumer is not None:
-                    if already_streamed:
+                if already_streamed:
+                    if _stream_consumer is not None:
                         _stream_consumer.on_segment_break()
-                    else:
-                        _stream_consumer.on_commentary(text)
+                    return
+                if _queue_interim_progress(text):
+                    return
+                if _stream_consumer is not None:
+                    if source.platform == Platform.MATTERMOST:
+                        return
+                    _stream_consumer.on_commentary(text)
                     return
                 if already_streamed or not _status_adapter or not str(text or "").strip():
+                    return
+                if source.platform == Platform.MATTERMOST:
                     return
                 try:
                     asyncio.run_coroutine_threadsafe(
                         _status_adapter.send(
                             _status_chat_id,
                             text,
-                            metadata=_status_thread_metadata,
+                            metadata={
+                                **(_status_thread_metadata or {}),
+                                "props": {
+                                    **((_status_thread_metadata or {}).get("props") or {}),
+                                    "hermes_interim": "true",
+                                },
+                            },
                         ),
                         _loop_for_step,
                     )
@@ -7885,6 +9002,7 @@ class GatewayRunner:
                     session_id=session_id,
                     platform=platform_key,
                     user_id=source.user_id,
+                    memory_namespace=getattr(source, "bot_id", None),
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
                 )
@@ -7895,7 +9013,7 @@ class GatewayRunner:
 
             # Per-message state — callbacks and reasoning config change every
             # turn and must not be baked into the cached agent constructor.
-            agent.tool_progress_callback = progress_callback if tool_progress_enabled else None
+            agent.tool_progress_callback = progress_callback if (tool_progress_enabled or agent_task_id) else None
             agent.step_callback = _step_callback_sync if _hooks_ref.loaded_hooks else None
             agent.stream_delta_callback = _stream_delta_cb
             agent.interim_assistant_callback = _interim_assistant_cb if _want_interim_messages else None
@@ -8232,8 +9350,7 @@ class GatewayRunner:
                 await asyncio.sleep(0.05)
             if session_key:
                 self._running_agents[session_key] = agent_holder[0]
-                if self._draining:
-                    self._update_runtime_status("draining")
+                self._update_runtime_status("draining" if self._draining else "running")
         
         tracking_task = asyncio.create_task(track_agent())
         
@@ -8661,6 +9778,28 @@ class GatewayRunner:
                     event_message_id=next_message_id,
                 )
         finally:
+            if workspace_version_root and workspace_version_before is not None:
+                try:
+                    from gateway.workspace_versions import record_workspace_changes
+
+                    record_workspace_changes(
+                        root=workspace_version_root,
+                        scope=workspace_version_scope,
+                        workspace_id=workspace_version_id,
+                        before=workspace_version_before,
+                        actor_bot_id=getattr(source, "bot_id", "") or "",
+                        source_post_id=event_message_id or "",
+                        task_id=collaboration_task_id or agent_task_id or session_id,
+                    )
+                except Exception:
+                    logger.debug("Failed to record workspace versions", exc_info=True)
+            if workspace_override_task_id:
+                try:
+                    from gateway.bot_workspace import clear_bot_workspace_turn_binding
+
+                    clear_bot_workspace_turn_binding(workspace_override_task_id)
+                except Exception:
+                    pass
             # Stop progress sender, interrupt monitor, and notification task
             if progress_task:
                 progress_task.cancel()
@@ -8684,8 +9823,7 @@ class GatewayRunner:
                 del self._running_agents[session_key]
             if session_key:
                 self._running_agents_ts.pop(session_key, None)
-            if self._draining:
-                self._update_runtime_status("draining")
+            self._update_runtime_status("draining" if self._draining else "running")
             
             # Wait for cancelled tasks
             for task in [progress_task, interrupt_monitor, tracking_task, _notify_task]:

@@ -682,6 +682,9 @@ class MessageEvent:
     # Auto-loaded skill(s) for topic/channel bindings (e.g., Telegram DM Topics,
     # Discord channel_skill_bindings).  A single name or ordered list.
     auto_skill: Optional[str | list[str]] = None
+
+    # Optional adapter-specific metadata passed through the gateway pipeline.
+    metadata: Optional[Dict[str, Any]] = None
     
     # Internal flag — set for synthetic events (e.g. background process
     # completion notifications) that must bypass user authorization checks.
@@ -1463,6 +1466,52 @@ class BasePlatformAdapter(ABC):
             logger.error("[%s] Fallback send also failed: %s", self.name, fallback_result.error)
         return fallback_result
 
+    def _record_agent_task_reply(self, event: "MessageEvent", result: "SendResult") -> None:
+        """Attach the delivered reply post ID to the Hermes task ledger."""
+        if not getattr(result, "success", False) or not getattr(result, "message_id", None):
+            return
+        metadata = getattr(event, "metadata", None)
+        if not isinstance(metadata, dict):
+            return
+        task_id = str(metadata.get("agent_task_id") or "").strip()
+        if not task_id:
+            return
+        try:
+            from gateway.agent_task_ledger import upsert_agent_task
+
+            bot_id = str(metadata.get("bot_id") or getattr(event.source, "bot_id", "") or "")
+            collaboration_task_id = str(metadata.get("collaboration_task_id") or "")
+            trigger_kind = str(metadata.get("trigger_kind") or "")
+            upsert_agent_task(
+                task_id=task_id,
+                post_id=str(getattr(event, "message_id", "") or ""),
+                channel_id=str(getattr(event.source, "chat_id", "") or ""),
+                thread_id=str(getattr(event.source, "thread_id", "") or metadata.get("thread_id") or ""),
+                bot_id=bot_id,
+                bot_username=str(metadata.get("bot_username") or ""),
+                status="replied",
+                current_step="reply delivered",
+                sender_id=str(getattr(event.source, "user_id", "") or ""),
+                sender_name=str(getattr(event.source, "user_name", "") or ""),
+                reply_post_id=str(result.message_id),
+                reply_channel_id=str(getattr(event.source, "chat_id", "") or ""),
+                reply_thread_id=str(metadata.get("thread_id") or getattr(event.source, "thread_id", "") or ""),
+            )
+            if collaboration_task_id and trigger_kind != "collaboration_finalizer":
+                try:
+                    from gateway.collaboration_task_store import update_subtask
+
+                    update_subtask(
+                        task_id=collaboration_task_id,
+                        bot_id=bot_id,
+                        status="replied",
+                        current_step="reply delivered",
+                    )
+                except Exception as exc:
+                    logger.debug("[%s] Failed to update collaboration reply status: %s", self.name, exc)
+        except Exception as exc:
+            logger.debug("[%s] Failed to record Agent task reply post: %s", self.name, exc)
+
     @staticmethod
     def _merge_caption(existing_text: Optional[str], new_text: str) -> str:
         """Merge a new caption into existing text, avoiding duplicates.
@@ -1611,7 +1660,14 @@ class BasePlatformAdapter(ABC):
         self._active_sessions[session_key] = interrupt_event
         
         # Start continuous typing indicator (refreshes every 2 seconds)
-        _thread_metadata = {"thread_id": event.source.thread_id} if event.source.thread_id else None
+        _thread_metadata = {}
+        if isinstance(getattr(event, "metadata", None), dict):
+            _thread_metadata.update(event.metadata)
+        if event.source.thread_id:
+            _thread_metadata["thread_id"] = event.source.thread_id
+        if getattr(event.source, "bot_id", None):
+            _thread_metadata["bot_id"] = event.source.bot_id
+        _thread_metadata = _thread_metadata or None
         typing_task = asyncio.create_task(self._keep_typing(event.source.chat_id, metadata=_thread_metadata))
         
         try:
@@ -1626,6 +1682,18 @@ class BasePlatformAdapter(ABC):
             # DEBUG to avoid noisy warnings for expected behavior.
             if not response:
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
+            if response:
+                suppress_public_response = bool(
+                    isinstance(getattr(event, "metadata", None), dict)
+                    and event.metadata.get("suppress_public_response")
+                )
+                if suppress_public_response:
+                    logger.info(
+                        "[%s] Suppressed internal Agent response for %s",
+                        self.name,
+                        event.source.chat_id,
+                    )
+                    response = ""
             if response:
                 # Extract MEDIA:<path> tags (from TTS tool) before other processing
                 media_files, response = self.extract_media(response)
@@ -1690,6 +1758,7 @@ class BasePlatformAdapter(ABC):
                         metadata=_thread_metadata,
                     )
                     _record_delivery(result)
+                    self._record_agent_task_reply(event, result)
 
                 # Human-like pacing delay between text and media
                 human_delay = self._get_human_delay()
@@ -1832,7 +1901,12 @@ class BasePlatformAdapter(ABC):
             try:
                 error_type = type(e).__name__
                 error_detail = str(e)[:300] if str(e) else "no details available"
-                _thread_metadata = {"thread_id": event.source.thread_id} if event.source.thread_id else None
+                _thread_metadata = {}
+                if event.source.thread_id:
+                    _thread_metadata["thread_id"] = event.source.thread_id
+                if getattr(event.source, "bot_id", None):
+                    _thread_metadata["bot_id"] = event.source.bot_id
+                _thread_metadata = _thread_metadata or None
                 await self.send(
                     chat_id=event.source.chat_id,
                     content=(
@@ -1898,6 +1972,7 @@ class BasePlatformAdapter(ABC):
         chat_topic: Optional[str] = None,
         user_id_alt: Optional[str] = None,
         chat_id_alt: Optional[str] = None,
+        bot_id: Optional[str] = None,
     ) -> SessionSource:
         """Helper to build a SessionSource for this platform."""
         # Normalize empty topic to None
@@ -1914,6 +1989,7 @@ class BasePlatformAdapter(ABC):
             chat_topic=chat_topic.strip() if chat_topic else None,
             user_id_alt=user_id_alt,
             chat_id_alt=chat_id_alt,
+            bot_id=bot_id,
         )
     
     @abstractmethod

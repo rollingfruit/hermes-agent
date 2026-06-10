@@ -98,6 +98,33 @@ class TestAgentConfigSignature:
         sig2 = GatewayRunner._agent_config_signature("claude-sonnet-4", runtime, ["hermes-telegram"], "")
         assert sig1 == sig2
 
+    def test_live_memory_snapshot_overrides_cached_prompt(self, tmp_path, monkeypatch):
+        """Gateway injects fresh bot memory without rewriting stored sessions."""
+        from gateway.run import GatewayRunner
+
+        hermes_home = tmp_path / "hermes-home"
+        memory_dir = hermes_home / "memories" / "bots" / "bot-123"
+        memory_dir.mkdir(parents=True)
+        (memory_dir / "MEMORY.md").write_text("客户M的合同签约日是2026-05-15。\n", encoding="utf-8")
+        (memory_dir / "USER.md").write_text("User prefers Chinese answers.\n", encoding="utf-8")
+        (hermes_home / "config.yaml").write_text(
+            "memory:\n"
+            "  memory_enabled: true\n"
+            "  user_profile_enabled: true\n"
+            "  memory_char_limit: 2200\n"
+            "  user_char_limit: 1375\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        prompt = GatewayRunner._build_live_memory_ephemeral_prompt("bot-123")
+
+        assert "Live Memory Snapshot" in prompt
+        assert "overrides" in prompt
+        assert "客户M的合同签约日是2026-05-15" in prompt
+        assert "User prefers Chinese answers." in prompt
+
 
 class TestAgentCacheLifecycle:
     """End-to-end cache behavior with real AIAgent construction."""

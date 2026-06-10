@@ -261,8 +261,23 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
             _start_cleanup_thread()
             logger.info("%s environment ready for task %s", env_type, task_id[:8])
 
-    # Build file_ops from the (guaranteed live) environment and cache it
-    file_ops = ShellFileOperations(terminal_env)
+    # Build file_ops from the (guaranteed live) environment and cache it.
+    # LocalEnvironment.init_session captures the process cwd and may update
+    # terminal_env.cwd before the first real command.  Respect task-scoped cwd
+    # overrides explicitly so read/write/patch paths stay rooted in the active
+    # bot workspace even when the terminal env's stored cwd is stale.
+    try:
+        from tools.terminal_tool import _task_env_overrides
+
+        file_ops_cwd = (_task_env_overrides.get(task_id, {}) or {}).get("cwd")
+    except Exception:
+        file_ops_cwd = None
+    file_ops = ShellFileOperations(terminal_env, cwd=file_ops_cwd)
+    logger.info(
+        "File operations ready for task %s cwd=%s",
+        str(task_id)[:8],
+        getattr(file_ops, "cwd", ""),
+    )
     with _file_ops_lock:
         _file_ops_cache[task_id] = file_ops
     return file_ops

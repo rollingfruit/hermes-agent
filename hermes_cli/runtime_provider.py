@@ -34,6 +34,66 @@ def _normalize_custom_provider_name(value: str) -> str:
     return value.strip().lower().replace(" ", "-")
 
 
+def _env_first(*keys: str) -> str:
+    for key in keys:
+        value = os.getenv(key, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _canonical_llm_provider(value: str) -> str:
+    normalized = (value or "").strip().lower().replace("_", "-")
+    aliases = {
+        "azure": "azure-openai",
+        "azure-openai": "azure-openai",
+        "modelarts": "modelarts",
+        "modelarts-maas": "modelarts",
+        "openrouter": "openrouter",
+    }
+    return aliases.get(normalized, normalized)
+
+
+def _llm_env_provider() -> str:
+    return _canonical_llm_provider(
+        _env_first("HERMES_LLM_PROVIDER", "LLM_PROVIDER", "HERMES_INFERENCE_PROVIDER")
+    )
+
+
+def _provider_env_config(provider: str) -> Dict[str, str]:
+    provider = _canonical_llm_provider(provider)
+    generic_base_url = _env_first("HERMES_LLM_BASE_URL", "LLM_BASE_URL")
+    generic_api_key = _env_first("HERMES_LLM_API_KEY", "LLM_API_KEY")
+    generic_model = _env_first("HERMES_LLM_MODEL", "LLM_MODEL", "HERMES_LLM_LARGE_MODEL", "LLM_LARGE_MODEL")
+
+    if provider == "azure-openai":
+        return {
+            "provider": "azure-openai",
+            "default": generic_model or _env_first("AZURE_OPENAI_DEPLOYMENT") or "gpt-5.4",
+            "base_url": generic_base_url or _env_first("AZURE_OPENAI_ENDPOINT"),
+            "api_key": generic_api_key or _env_first("AZURE_OPENAI_API_KEY"),
+            "azure_api_version": _env_first("HERMES_LLM_AZURE_API_VERSION", "AZURE_OPENAI_API_VERSION") or "2024-12-01-preview",
+            "api_mode": "chat_completions",
+        }
+    if provider == "modelarts":
+        return {
+            "provider": "modelarts",
+            "default": generic_model or _env_first("MODELARTS_MODEL") or "deepseek-v3.2",
+            "base_url": generic_base_url or _env_first("MODELARTS_BASE_URL") or "https://api.modelarts-maas.com/v2",
+            "api_key": generic_api_key or _env_first("MODELARTS_API_KEY"),
+            "api_mode": "chat_completions",
+        }
+    if provider == "openrouter":
+        return {
+            "provider": "openrouter",
+            "default": generic_model or _env_first("OPENROUTER_MODEL", "OPENAI_MODEL"),
+            "base_url": generic_base_url or _env_first("OPENROUTER_BASE_URL") or OPENROUTER_BASE_URL,
+            "api_key": generic_api_key or _env_first("OPENROUTER_API_KEY", "OPENAI_API_KEY"),
+            "api_mode": "chat_completions",
+        }
+    return {}
+
+
 def _detect_api_mode_for_url(base_url: str) -> Optional[str]:
     """Auto-detect api_mode from the resolved base URL.
 
@@ -72,6 +132,11 @@ def _get_model_config() -> Dict[str, Any]:
     model_cfg = config.get("model")
     if isinstance(model_cfg, dict):
         cfg = dict(model_cfg)
+        env_provider = _llm_env_provider()
+        env_cfg = _provider_env_config(env_provider) if env_provider else {}
+        for key, value in env_cfg.items():
+            if value:
+                cfg[key] = value
         # Accept "model" as alias for "default" (users intuitively write model.model)
         if not cfg.get("default") and cfg.get("model"):
             cfg["default"] = cfg["model"]
@@ -85,7 +150,15 @@ def _get_model_config() -> Dict[str, Any]:
                 cfg["default"] = detected
         return cfg
     if isinstance(model_cfg, str) and model_cfg.strip():
-        return {"default": model_cfg.strip()}
+        cfg = {"default": model_cfg.strip()}
+        env_provider = _llm_env_provider()
+        env_cfg = _provider_env_config(env_provider) if env_provider else {}
+        cfg.update({key: value for key, value in env_cfg.items() if value})
+        return cfg
+    env_provider = _llm_env_provider()
+    env_cfg = _provider_env_config(env_provider) if env_provider else {}
+    if env_cfg:
+        return {key: value for key, value in env_cfg.items() if value}
     return {}
 
 
@@ -209,20 +282,68 @@ def _resolve_runtime_from_pool_entry(
 def resolve_requested_provider(requested: Optional[str] = None) -> str:
     """Resolve provider request from explicit arg, config, then env."""
     if requested and requested.strip():
-        return requested.strip().lower()
+        return _canonical_llm_provider(requested)
+
+    env_provider = _llm_env_provider()
+    if env_provider:
+        return env_provider
 
     model_cfg = _get_model_config()
     cfg_provider = model_cfg.get("provider")
     if isinstance(cfg_provider, str) and cfg_provider.strip():
-        return cfg_provider.strip().lower()
+        return _canonical_llm_provider(cfg_provider)
 
     # Prefer the persisted config selection over any stale shell/.env
     # provider override so chat uses the endpoint the user last saved.
-    env_provider = os.getenv("HERMES_INFERENCE_PROVIDER", "").strip().lower()
+    env_provider = _canonical_llm_provider(os.getenv("HERMES_INFERENCE_PROVIDER", ""))
     if env_provider:
         return env_provider
 
     return "auto"
+
+
+def _resolve_unified_llm_runtime(
+    *,
+    requested_provider: str,
+    explicit_api_key: Optional[str] = None,
+    explicit_base_url: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    provider = _canonical_llm_provider(requested_provider)
+    if provider not in {"azure-openai", "modelarts"}:
+        return None
+
+    model_cfg = _get_model_config()
+    base_url = (
+        (explicit_base_url or "").strip()
+        or str(model_cfg.get("base_url") or "").strip()
+    ).rstrip("/")
+    api_key = (
+        (explicit_api_key or "").strip()
+        or str(model_cfg.get("api_key") or "").strip()
+    )
+    model = str(model_cfg.get("default") or model_cfg.get("model") or "").strip()
+
+    if provider == "azure-openai":
+        return {
+            "provider": "azure-openai",
+            "api_mode": "chat_completions",
+            "base_url": base_url or "https://taden-mfzdue3u-swedencentral.cognitiveservices.azure.com",
+            "api_key": api_key,
+            "azure_api_version": str(model_cfg.get("azure_api_version") or "2024-12-01-preview").strip(),
+            "model": model or "gpt-5.4",
+            "source": "llm-env/config",
+            "requested_provider": requested_provider,
+        }
+
+    return {
+        "provider": "custom",
+        "api_mode": "chat_completions",
+        "base_url": base_url or "https://api.modelarts-maas.com/v2",
+        "api_key": api_key or "no-key-required",
+        "model": model or "deepseek-v3.2",
+        "source": "llm-env/config:modelarts",
+        "requested_provider": requested_provider,
+    }
 
 
 def _try_resolve_from_custom_pool(
@@ -393,6 +514,8 @@ def _resolve_openrouter_runtime(
                 use_config_base_url = True
         elif requested_norm == "custom" and cfg_provider == "custom":
             use_config_base_url = True
+        elif requested_norm == "openrouter" and cfg_provider == "openrouter":
+            use_config_base_url = True
 
     base_url = (
         (explicit_base_url or "").strip()
@@ -410,6 +533,7 @@ def _resolve_openrouter_runtime(
     if _is_openrouter_url:
         api_key_candidates = [
             explicit_api_key,
+            (cfg_api_key if use_config_base_url else ""),
             os.getenv("OPENROUTER_API_KEY"),
             os.getenv("OPENAI_API_KEY"),
         ]
@@ -600,6 +724,14 @@ def resolve_runtime_provider(
 ) -> Dict[str, Any]:
     """Resolve runtime provider credentials for agent execution."""
     requested_provider = resolve_requested_provider(requested)
+
+    unified_runtime = _resolve_unified_llm_runtime(
+        requested_provider=requested_provider,
+        explicit_api_key=explicit_api_key,
+        explicit_base_url=explicit_base_url,
+    )
+    if unified_runtime:
+        return unified_runtime
 
     custom_runtime = _resolve_named_custom_runtime(
         requested_provider=requested_provider,

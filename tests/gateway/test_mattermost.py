@@ -246,6 +246,46 @@ class TestMattermostSend:
         assert "root_id" not in payload
 
     @pytest.mark.asyncio
+    async def test_send_only_renders_smart_office_cards_for_matching_intent(self):
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.json = AsyncMock(return_value={"id": "post-card"})
+        mock_resp.text = AsyncMock(return_value="")
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
+        self.adapter._session.post = MagicMock(return_value=mock_resp)
+
+        content = 'Done.\n```json\n{"cards":[{"type":"summary_card","title":"T"}]}\n```'
+        result = await self.adapter.send(
+            "channel_1",
+            content,
+            metadata={"smart_office_intent": "channel_summary"},
+        )
+
+        assert result.success is True
+        payload = self.adapter._session.post.call_args[1]["json"]
+        assert payload["message"] == "Done."
+        assert payload["props"]["hermes_smart_office"]["cards"][0]["title"] == "T"
+
+    @pytest.mark.asyncio
+    async def test_send_strips_smart_office_envelope_without_matching_intent(self):
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.json = AsyncMock(return_value={"id": "post-no-card"})
+        mock_resp.text = AsyncMock(return_value="")
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
+        self.adapter._session.post = MagicMock(return_value=mock_resp)
+
+        content = 'Done.\n```json\n{"cards":[{"type":"summary_card","title":"T"}]}\n```'
+        result = await self.adapter.send("channel_1", content)
+
+        assert result.success is True
+        payload = self.adapter._session.post.call_args[1]["json"]
+        assert payload["message"] == "Done."
+        assert "props" not in payload
+
+    @pytest.mark.asyncio
     async def test_send_api_failure(self):
         """When API returns error, send should return failure."""
         mock_resp = AsyncMock()
@@ -260,6 +300,64 @@ class TestMattermostSend:
         result = await self.adapter.send("channel_1", "Hello!")
 
         assert result.success is False
+
+
+class TestMultiMattermostEdit:
+    @pytest.mark.asyncio
+    async def test_edit_message_uses_recorded_message_owner(self):
+        from gateway.platforms.base import SendResult
+        from gateway.platforms.mattermost import MultiMattermostAdapter
+
+        config = PlatformConfig(enabled=True, extra={"url": "https://mm.example.com"}, accounts=[])
+        adapter = MultiMattermostAdapter(config)
+
+        owner = MagicMock()
+        owner._bot_username = "owner-bot"
+        owner._account_name = "owner"
+        owner._bot_user_id = "bot-owner"
+        owner.edit_message = AsyncMock(return_value=SendResult(success=True, message_id="post-1"))
+        other = MagicMock()
+        other._bot_username = "other-bot"
+        other._account_name = "other"
+        other._bot_user_id = "bot-other"
+        other.edit_message = AsyncMock(return_value=SendResult(success=False, error="forbidden"))
+
+        adapter._children = [other, owner]
+        adapter._message_owner["post-1"] = owner
+
+        result = await adapter.edit_message("channel-1", "post-1", "updated")
+
+        assert result.success is True
+        owner.edit_message.assert_awaited_once_with("channel-1", "post-1", "updated")
+        other.edit_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_edit_message_recovers_owner_when_cache_missing(self):
+        from gateway.platforms.base import SendResult
+        from gateway.platforms.mattermost import MultiMattermostAdapter
+
+        config = PlatformConfig(enabled=True, extra={"url": "https://mm.example.com"}, accounts=[])
+        adapter = MultiMattermostAdapter(config)
+
+        wrong = MagicMock()
+        wrong._bot_username = "wrong-bot"
+        wrong._account_name = "wrong"
+        wrong._bot_user_id = "bot-wrong"
+        wrong.edit_message = AsyncMock(return_value=SendResult(success=False, error="forbidden"))
+        owner = MagicMock()
+        owner._bot_username = "owner-bot"
+        owner._account_name = "owner"
+        owner._bot_user_id = "bot-owner"
+        owner.edit_message = AsyncMock(return_value=SendResult(success=True, message_id="post-1"))
+
+        adapter._children = [wrong, owner]
+
+        result = await adapter.edit_message("channel-1", "post-1", "updated")
+
+        assert result.success is True
+        wrong.edit_message.assert_awaited_once_with("channel-1", "post-1", "updated")
+        owner.edit_message.assert_awaited_once_with("channel-1", "post-1", "updated")
+        assert adapter._message_owner["post-1"] is owner
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +548,165 @@ class TestMattermostMentionBehavior:
             assert not self.adapter.handle_message.called
 
     @pytest.mark.asyncio
+    async def test_no_mention_strong_task_intent_triggers_primary_agent(self):
+        """Strong task intents can wake one primary Agent without @mention."""
+        with patch.dict(os.environ, {"MATTERMOST_REQUIRE_MENTION": "true"}):
+            await self.adapter._handle_ws_event(
+                self._make_event("帮我记录一个需求：这个 Bug 需要跟进，登录页偶现 500")
+            )
+
+        assert self.adapter.handle_message.called
+        msg = self.adapter.handle_message.call_args[0][0]
+        assert msg.metadata["route_decision"]["trigger_kind"] == "no_mention_intent"
+        assert msg.metadata["route_decision"]["intent"] == "requirement"
+        assert msg.metadata["agent_task_id"] == "post_mention:bot_user_id"
+        assert msg.metadata["thread_id"] == "post_mention"
+        assert not msg.text.startswith("/smart-office")
+
+    @pytest.mark.asyncio
+    async def test_no_mention_todo_requirement_does_not_force_smart_office(self):
+        with patch.dict(os.environ, {"MATTERMOST_REQUIRE_MENTION": "true"}):
+            await self.adapter._handle_ws_event(
+                self._make_event("帮我记录一个待办：登录页 Bug 需要跟进。")
+            )
+
+        assert self.adapter.handle_message.called
+        msg = self.adapter.handle_message.call_args[0][0]
+        assert msg.metadata["route_decision"]["trigger_kind"] == "no_mention_intent"
+        assert msg.metadata["route_decision"]["intent"] in {"requirement", "bug"}
+        assert not msg.text.startswith("/smart-office")
+
+    @pytest.mark.asyncio
+    async def test_no_mention_strong_task_skips_non_primary_agent(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self.adapter._bot_user_id = "w-bot-id"
+        self.adapter._bot_username = "w00938605_assistant"
+        self.adapter._available_collaboration_bots = lambda: [
+            {
+                "bot_id": "d-bot-id",
+                "username": "d00930468_assistant",
+                "role_tags": ["qa", "测试"],
+                "capabilities": ["Bug 复现", "测试点补充"],
+            },
+            {
+                "bot_id": "w-bot-id",
+                "username": "w00938605_assistant",
+                "role_tags": ["product", "pm"],
+                "capabilities": ["需求分析"],
+            },
+        ]
+
+        await self.adapter._handle_ws_event(
+            self._make_event("这个 Bug 需要跟进：请补充复现步骤和测试点。")
+        )
+
+        assert not self.adapter.handle_message.called
+        ledger = json.loads((tmp_path / "agent_task_ledger.json").read_text(encoding="utf-8"))
+        task = ledger["tasks"]["post_mention:w-bot-id"]
+        assert task["status"] == "dropped"
+        assert task["reason"] == "not_primary_agent"
+
+    @pytest.mark.asyncio
+    async def test_no_mention_strong_task_does_not_auto_trigger_bot_authored_message(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self.adapter._is_bot_user = AsyncMock(return_value=True)
+
+        with patch.dict(os.environ, {"MATTERMOST_REQUIRE_MENTION": "true"}):
+            await self.adapter._handle_ws_event(
+                self._make_event("已记录这个需求要点：后续需要继续跟进。")
+            )
+
+        assert not self.adapter.handle_message.called
+        assert not (tmp_path / "agent_task_ledger.json").exists()
+
+    @pytest.mark.asyncio
+    async def test_no_mention_multi_role_request_dispatches_collaboration(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self.adapter._bot_user_id = "w-bot-id"
+        self.adapter._bot_username = "w00938605_assistant"
+        self.adapter._available_collaboration_bots = lambda: [
+            {
+                "bot_id": "w-bot-id",
+                "username": "w00938605_assistant",
+                "role_tags": ["product", "pm", "leader"],
+                "capabilities": ["需求价值分析", "任务拆解", "最终汇总"],
+            },
+            {
+                "bot_id": "d-bot-id",
+                "username": "d00930468_assistant",
+                "role_tags": ["qa", "test", "测试"],
+                "capabilities": ["Bug 复现", "测试点补充"],
+            },
+            {
+                "bot_id": "z-bot-id",
+                "username": "z00578775_assistant",
+                "role_tags": ["engineer", "研发"],
+                "capabilities": ["技术可行性"],
+            },
+        ]
+
+        with patch("gateway.platforms.mattermost.dispatch_subtasks", new=AsyncMock()) as dispatch:
+            await self.adapter._handle_ws_event(
+                self._make_event(
+                    "帮我记录一个需求：群聊里需要自动识别 Bug 线索并提醒负责人跟进。"
+                    "请拆成产品价值、测试复现、研发可行性三个处理步骤，"
+                    "并分派给合适 Agent，最后给出闭环结论。"
+                )
+            )
+
+        assert not self.adapter.handle_message.called
+        assert dispatch.called
+        kwargs = dispatch.call_args.kwargs
+        assert [item["bot_id"] for item in kwargs["subtasks"]] == ["w-bot-id"]
+        assert kwargs["finalizer_subtask"]["bot_id"] == "w-bot-id"
+        task_store = json.loads((tmp_path / "collaboration_tasks.json").read_text(encoding="utf-8"))
+        task = next(iter(task_store["tasks"].values()))
+        assert [item["bot_id"] for item in task["subtasks"]] == ["w-bot-id", "d-bot-id", "z-bot-id"]
+
+    @pytest.mark.asyncio
+    async def test_explicit_multi_mention_primary_only_suppresses_non_primary(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self.adapter._bot_user_id = "w-bot-id"
+        self.adapter._bot_username = "w00938605_assistant"
+        self.adapter._available_collaboration_bots = lambda: [
+            {"bot_id": "d-bot-id", "username": "d00930468_assistant"},
+            {"bot_id": "w-bot-id", "username": "w00938605_assistant"},
+        ]
+
+        await self.adapter._handle_ws_event(
+            self._make_event(
+                "@d00930468_assistant @w00938605_assistant 请只选择一个主处理 Agent 闭环，另一个不要抢答。"
+            )
+        )
+
+        assert not self.adapter.handle_message.called
+        ledger = json.loads((tmp_path / "agent_task_ledger.json").read_text(encoding="utf-8"))
+        task = ledger["tasks"]["post_mention:w-bot-id"]
+        assert task["status"] == "dropped"
+        assert task["reason"] == "primary_agent_selected"
+
+    @pytest.mark.asyncio
+    async def test_explicit_multi_mention_primary_only_primary_handles_message(self):
+        self.adapter._bot_user_id = "d-bot-id"
+        self.adapter._bot_username = "d00930468_assistant"
+        self.adapter._available_collaboration_bots = lambda: [
+            {"bot_id": "d-bot-id", "username": "d00930468_assistant"},
+            {"bot_id": "w-bot-id", "username": "w00938605_assistant"},
+        ]
+
+        await self.adapter._handle_ws_event(
+            self._make_event(
+                "@d00930468_assistant @w00938605_assistant 请只选择一个主处理 Agent 闭环，另一个不要抢答。"
+            )
+        )
+
+        assert self.adapter.handle_message.called
+        msg = self.adapter.handle_message.call_args[0][0]
+        assert msg.metadata["route_decision"]["visible_mode"] == "primary_only"
+        assert "@d00930468_assistant" not in msg.text
+        assert "@w00938605_assistant" not in msg.text
+
+    @pytest.mark.asyncio
     async def test_require_mention_false_responds_to_all(self):
         """MATTERMOST_REQUIRE_MENTION=false: respond to all channel messages."""
         with patch.dict(os.environ, {"MATTERMOST_REQUIRE_MENTION": "false"}):
@@ -481,6 +738,65 @@ class TestMattermostMentionBehavior:
             assert self.adapter.handle_message.called
 
     @pytest.mark.asyncio
+    async def test_thread_without_mention_requires_bot_in_root(self):
+        """Thread auto-followup must not broadcast every bot in an open channel."""
+        self.adapter._api_get = AsyncMock(return_value={
+            "id": "root-post",
+            "user_id": "human-1",
+            "message": "@other-bot root question",
+        })
+        event = self._make_event("请回复ok")
+        post = json.loads(event["data"]["post"])
+        post["root_id"] = "root-post"
+        event["data"]["post"] = json.dumps(post)
+
+        with patch.dict(os.environ, {"MATTERMOST_REQUIRE_MENTION": "true"}):
+            await self.adapter._handle_ws_event(event)
+
+        assert not self.adapter.handle_message.called
+
+    @pytest.mark.asyncio
+    async def test_thread_without_mention_allowed_when_root_mentions_bot(self):
+        self.adapter._api_get = AsyncMock(return_value={
+            "id": "root-post",
+            "user_id": "human-1",
+            "message": "@hermes-bot root question",
+        })
+        event = self._make_event("继续")
+        post = json.loads(event["data"]["post"])
+        post["root_id"] = "root-post"
+        event["data"]["post"] = json.dumps(post)
+
+        with patch.dict(os.environ, {"MATTERMOST_REQUIRE_MENTION": "true"}):
+            await self.adapter._handle_ws_event(event)
+
+        assert self.adapter.handle_message.called
+
+    @pytest.mark.asyncio
+    async def test_thread_followup_suppressed_when_message_mentions_other_bot(self):
+        """Explicit bot mentions in a thread should not wake root-participant bots."""
+        self.adapter._bot_user_id = "z-bot-id"
+        self.adapter._bot_username = "z00616552_assistant"
+        self.adapter._api_get = AsyncMock(return_value={
+            "id": "root-post",
+            "user_id": "human-1",
+            "message": "@z00616552_assistant root question",
+        })
+        self.adapter._available_collaboration_bots = lambda: [
+            {"bot_id": "k-bot-id", "username": "k00911027_assistant"},
+            {"bot_id": "z-bot-id", "username": "z00616552_assistant"},
+        ]
+        event = self._make_event("@k00911027_assistant 请检查定时任务")
+        post = json.loads(event["data"]["post"])
+        post["root_id"] = "root-post"
+        event["data"]["post"] = json.dumps(post)
+
+        with patch.dict(os.environ, {"MATTERMOST_REQUIRE_MENTION": "true"}):
+            await self.adapter._handle_ws_event(event)
+
+        assert not self.adapter.handle_message.called
+
+    @pytest.mark.asyncio
     async def test_mention_stripped_from_text(self):
         """@mention is stripped from message text."""
         with patch.dict(os.environ, {}, clear=False):
@@ -492,6 +808,111 @@ class TestMattermostMentionBehavior:
             msg = self.adapter.handle_message.call_args[0][0]
             assert "@hermes-bot" not in msg.text
             assert "2+2" in msg.text
+
+    def test_mention_requires_full_username_token(self):
+        self.adapter._bot_username = "h00629533_assistant"
+
+        assert self.adapter._message_mentions_this_bot("@h00629533_assistant 你好")
+        assert self.adapter._message_mentions_this_bot("@h00629533_assistant, 你好")
+        assert not self.adapter._message_mentions_this_bot("@h00629533_assistant_2 你好")
+
+    @pytest.mark.asyncio
+    async def test_prefix_mention_does_not_trigger_base_bot(self):
+        self.adapter._bot_username = "h00629533_assistant"
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MATTERMOST_REQUIRE_MENTION", None)
+            await self.adapter._handle_ws_event(
+                self._make_event("@h00629533_assistant_2 你的创建时间?")
+            )
+
+        assert not self.adapter.handle_message.called
+
+    @pytest.mark.asyncio
+    async def test_exact_suffixed_mention_triggers_and_strips(self):
+        self.adapter._bot_username = "h00629533_assistant_2"
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MATTERMOST_REQUIRE_MENTION", None)
+            await self.adapter._handle_ws_event(
+                self._make_event("@h00629533_assistant_2 你的创建时间?")
+            )
+
+        assert self.adapter.handle_message.called
+        msg = self.adapter.handle_message.call_args[0][0]
+        assert msg.text == "你的创建时间?"
+
+    @pytest.mark.asyncio
+    async def test_gm_review_queues_suggestion_before_owner_card(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "agent_registry.json").write_text(
+            json.dumps({"bot_user_id": {"policy": {"allow_non_owner_channel_invite": True}}}),
+            encoding="utf-8",
+        )
+        (tmp_path / "channel_registry.json").write_text(
+            json.dumps({"chan_456": {"policy": {"open_bot_access": True}}}),
+            encoding="utf-8",
+        )
+        (tmp_path / "gm_agent_registry.json").write_text(
+            json.dumps({"bot_user_id": {"mode": "gm_review", "gm_channel_id": "gm-chan", "regex_rules": [{"pattern": "合同", "action": "ask_owner", "label": "合同"}]}}),
+            encoding="utf-8",
+        )
+        from gateway import agent_registry, channel_policy, gm_registry
+
+        monkeypatch.setattr(agent_registry, "_registry_cache", (0.0, {}))
+        monkeypatch.setattr(channel_policy, "_registry_cache", (0.0, {}))
+        monkeypatch.setattr(gm_registry, "_registry_cache", (0.0, {}))
+        self.adapter._allowed_user_ids = {"owner_user_id"}
+        self.adapter._is_bot_user = AsyncMock(return_value=False)
+        self.adapter.get_chat_info = AsyncMock(return_value={"name": "Project"})
+        self.adapter.send = AsyncMock(return_value=MagicMock(success=True, message_id="card-1"))
+
+        await self.adapter._handle_ws_event(self._make_event("@hermes-bot 客户合同金额是多少"))
+
+        assert not self.adapter.handle_message.called
+        assert (tmp_path / "gm_review_requests.json").exists()
+        reviews = json.loads((tmp_path / "gm_review_requests.json").read_text(encoding="utf-8"))
+        assert len(reviews) == 1
+        review = next(iter(reviews.values()))
+        assert review["gm_channel_id"] == "gm-chan"
+        assert review["review"]["layer"] == "regex"
+        assert review["status"] == "suggesting"
+        suggestions = (tmp_path / ".gm_suggestions").read_text(encoding="utf-8")
+        assert '"review_id": "' in suggestions
+        assert '"gm_channel_id": "gm-chan"' in suggestions
+        assert self.adapter.send.call_args_list[0].args[0] == "chan_456"
+
+    @pytest.mark.asyncio
+    async def test_gm_review_applies_to_non_owner_dm(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "agent_registry.json").write_text(
+            json.dumps({"bot_user_id": {"policy": {"allow_non_owner_dm": True}}}),
+            encoding="utf-8",
+        )
+        (tmp_path / "gm_agent_registry.json").write_text(
+            json.dumps({"bot_user_id": {"mode": "gm_review", "gm_channel_id": "gm-chan", "regex_rules": [{"pattern": "合同", "action": "ask_owner", "label": "合同"}]}}),
+            encoding="utf-8",
+        )
+        from gateway import agent_registry, gm_registry
+
+        monkeypatch.setattr(agent_registry, "_registry_cache", (0.0, {}))
+        monkeypatch.setattr(gm_registry, "_registry_cache", (0.0, {}))
+        self.adapter._allowed_user_ids = {"owner_user_id"}
+        self.adapter._is_bot_user = AsyncMock(return_value=False)
+        self.adapter.get_chat_info = AsyncMock(return_value={"name": "UserB DM"})
+        self.adapter.send = AsyncMock(return_value=MagicMock(success=True, message_id="notice-1"))
+
+        await self.adapter._handle_ws_event(self._make_event("合同", channel_type="D", channel_id="dm-userb-bot"))
+
+        assert not self.adapter.handle_message.called
+        reviews = json.loads((tmp_path / "gm_review_requests.json").read_text(encoding="utf-8"))
+        review = next(iter(reviews.values()))
+        assert review["source_channel_type"] == "D"
+        assert review["source_channel_id"] == "dm-userb-bot"
+        assert review["review"]["layer"] == "regex"
+        suggestions = (tmp_path / ".gm_suggestions").read_text(encoding="utf-8")
+        assert '"source_channel_type": "D"' in suggestions
+        assert self.adapter.send.call_args_list[0].args[0] == "dm-userb-bot"
 
 
 # ---------------------------------------------------------------------------

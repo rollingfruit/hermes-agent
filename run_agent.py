@@ -519,6 +519,7 @@ class AIAgent:
         api_key: str = None,
         provider: str = None,
         api_mode: str = None,
+        azure_api_version: str = None,
         acp_command: str = None,
         acp_args: list[str] | None = None,
         command: str = None,
@@ -559,6 +560,7 @@ class AIAgent:
         prefill_messages: List[Dict[str, Any]] = None,
         platform: str = None,
         user_id: str = None,
+        memory_namespace: str = None,
         skip_context_files: bool = False,
         skip_memory: bool = False,
         session_db=None,
@@ -614,6 +616,7 @@ class AIAgent:
 
         self.model = model
         self.max_iterations = max_iterations
+        self.memory_namespace = memory_namespace
         # Shared iteration budget — parent creates, children inherit.
         # Consumed by every LLM turn across parent + all subagents.
         self.iteration_budget = iteration_budget or IterationBudget(max_iterations)
@@ -640,6 +643,7 @@ class AIAgent:
         self.base_url = base_url or ""
         provider_name = provider.strip().lower() if isinstance(provider, str) and provider.strip() else None
         self.provider = provider_name or ""
+        self.azure_api_version = azure_api_version or os.getenv("AZURE_OPENAI_API_VERSION", "") or os.getenv("HERMES_LLM_AZURE_API_VERSION", "")
         self.acp_command = acp_command or command
         self.acp_args = list(acp_args or args or [])
         if api_mode in {"chat_completions", "codex_responses", "anthropic_messages"}:
@@ -676,9 +680,9 @@ class AIAgent:
         # auto-upgrade for direct OpenAI URLs (api.openai.com) since all
         # newer tool-calling models prefer Responses there.
         if self.api_mode == "chat_completions" and (
-            self._is_direct_openai_url()
+            (self._is_direct_openai_url() and self.provider != "azure-openai")
             or self._model_requires_responses_api(self.model)
-        ):
+        ) and self.provider != "azure-openai":
             self.api_mode = "codex_responses"
 
         # Pre-warm OpenRouter model metadata cache in a background thread.
@@ -855,6 +859,8 @@ class AIAgent:
                 # Explicit credentials from CLI/gateway — construct directly.
                 # The runtime provider resolver already handled auth for us.
                 client_kwargs = {"api_key": api_key, "base_url": base_url}
+                if self.provider == "azure-openai":
+                    client_kwargs["azure_api_version"] = self.azure_api_version or "2024-12-01-preview"
                 if self.provider == "copilot-acp":
                     client_kwargs["command"] = self.acp_command
                     client_kwargs["args"] = self.acp_args
@@ -1106,6 +1112,7 @@ class AIAgent:
                     self._memory_store = MemoryStore(
                         memory_char_limit=mem_config.get("memory_char_limit", 2200),
                         user_char_limit=mem_config.get("user_char_limit", 1375),
+                        namespace=memory_namespace,
                     )
                     self._memory_store.load_from_disk()
             except Exception:
@@ -1535,6 +1542,8 @@ class AIAgent:
                 "api_key": effective_key,
                 "base_url": effective_base,
             }
+            if new_provider == "azure-openai":
+                self._client_kwargs["azure_api_version"] = self.azure_api_version or "2024-12-01-preview"
             self.client = self._create_openai_client(
                 dict(self._client_kwargs),
                 reason="switch_model",
@@ -1855,7 +1864,7 @@ class AIAgent:
         'max_completion_tokens'. OpenRouter, local models, and older
         OpenAI models use 'max_tokens'.
         """
-        if self._is_direct_openai_url():
+        if self._is_direct_openai_url() or self.provider == "azure-openai":
             return {"max_completion_tokens": value}
         return {"max_tokens": value}
 
@@ -4051,6 +4060,25 @@ class AIAgent:
                 reason,
                 shared,
                 self._client_log_context(),
+            )
+            return client
+        if self.provider == "azure-openai":
+            from openai import AzureOpenAI
+
+            azure_kwargs = dict(client_kwargs)
+            azure_endpoint = str(azure_kwargs.pop("base_url", "") or "").rstrip("/")
+            api_version = azure_kwargs.pop("azure_api_version", None) or self.azure_api_version or "2024-12-01-preview"
+            client = AzureOpenAI(
+                api_key=azure_kwargs.pop("api_key", ""),
+                azure_endpoint=azure_endpoint,
+                api_version=api_version,
+            )
+            logger.info(
+                "Azure OpenAI client created (%s, shared=%s) %s api_version=%s",
+                reason,
+                shared,
+                self._client_log_context(),
+                api_version,
             )
             return client
         client = OpenAI(**client_kwargs)
@@ -9897,7 +9925,6 @@ class AIAgent:
                         if fallback:
                             _turn_exit_reason = "fallback_prior_turn_content"
                             logger.info("Empty follow-up after tool calls — using prior turn content as final response")
-                            self._emit_status("↻ Empty response after tool calls — using earlier content as final answer")
                             self._last_content_with_tools = None
                             self._empty_content_retries = 0
                             for i in range(len(messages) - 1, -1, -1):
