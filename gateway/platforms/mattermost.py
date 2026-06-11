@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -64,6 +65,8 @@ _TRIGGER_GATE_SEEN_AT: Dict[str, float] = {}
 _TRIGGER_GATE_TTL_SECONDS = 300.0
 _COLLAB_LEADER_LOCK: Optional[asyncio.Lock] = None
 _COLLAB_LEADERS: Dict[str, float] = {}
+_CGS_SIGNAL_LOCK: Optional[asyncio.Lock] = None
+_CGS_SIGNAL_SEEN_AT: Dict[str, float] = {}
 
 # Mattermost post size limit (server default is 16383, but 4000 is the
 # practical limit for readable messages — matching OpenClaw's choice).
@@ -214,6 +217,28 @@ async def _claim_collaboration_leader(channel_id: str, post_id: str) -> bool:
         if key in _COLLAB_LEADERS:
             return False
         _COLLAB_LEADERS[key] = now
+        return True
+
+
+async def _claim_cgs_signal(post_id: str) -> bool:
+    """Reserve one CGS ingestion write for a Mattermost post across bot accounts."""
+    global _CGS_SIGNAL_LOCK
+    if not post_id:
+        return False
+    if _CGS_SIGNAL_LOCK is None:
+        _CGS_SIGNAL_LOCK = asyncio.Lock()
+    now = asyncio.get_running_loop().time()
+    async with _CGS_SIGNAL_LOCK:
+        stale = [
+            stale_key
+            for stale_key, seen_at in _CGS_SIGNAL_SEEN_AT.items()
+            if now - seen_at > _TRIGGER_GATE_TTL_SECONDS
+        ]
+        for stale_key in stale:
+            _CGS_SIGNAL_SEEN_AT.pop(stale_key, None)
+        if post_id in _CGS_SIGNAL_SEEN_AT:
+            return False
+        _CGS_SIGNAL_SEEN_AT[post_id] = now
         return True
 
 # Reconnect parameters (exponential backoff).
@@ -375,6 +400,7 @@ class MattermostAdapter(BasePlatformAdapter):
         self._ws: Any = None       # aiohttp.ClientWebSocketResponse
         self._ws_task: Optional[asyncio.Task] = None
         self._reconnect_task: Optional[asyncio.Task] = None
+        self._cgs_poll_task: Optional[asyncio.Task] = None
         self._closing = False
 
         # Reply mode: "thread" to nest replies, "off" for flat messages.
@@ -388,6 +414,86 @@ class MattermostAdapter(BasePlatformAdapter):
         self._user_is_bot_cache: Dict[str, bool] = {}
         self._thread_follow_cache: Dict[str, bool] = {}
         self._multi_parent: Optional["MultiMattermostAdapter"] = None
+        self._cgs_url: str = (
+            str(config.extra.get("context_governance_url") or "")
+            or str(config.extra.get("cgs_url") or "")
+            or os.getenv("CONTEXT_GOVERNANCE_URL", "")
+            or os.getenv("CGS_URL", "")
+        ).strip().rstrip("/")
+        self._cgs_enabled: bool = _as_bool(
+            config.extra.get("context_governance_enabled")
+            if "context_governance_enabled" in config.extra
+            else os.getenv("CONTEXT_GOVERNANCE_ENABLED", "false")
+        ) and bool(self._cgs_url)
+        self._cgs_sync_unmentioned_messages: bool = _as_bool(
+            config.extra.get("cgs_sync_unmentioned_messages")
+            if "cgs_sync_unmentioned_messages" in config.extra
+            else os.getenv("CGS_SYNC_UNMENTIONED_MESSAGES", "false")
+        )
+        self._cgs_owns_image_recognition: bool = _as_bool(
+            config.extra.get("cgs_owns_image_recognition")
+            if "cgs_owns_image_recognition" in config.extra
+            else os.getenv("CGS_OWNS_IMAGE_RECOGNITION", "false")
+        )
+        self._cgs_owns_document_extraction: bool = _as_bool(
+            config.extra.get("cgs_owns_document_extraction")
+            if "cgs_owns_document_extraction" in config.extra
+            else os.getenv("CGS_OWNS_DOCUMENT_EXTRACTION", "false")
+        )
+        try:
+            self._cgs_ocr_wait_seconds = float(
+                config.extra.get("cgs_ocr_wait_seconds")
+                if "cgs_ocr_wait_seconds" in config.extra
+                else os.getenv("CGS_OCR_WAIT_SECONDS", "0")
+            )
+        except (TypeError, ValueError):
+            self._cgs_ocr_wait_seconds = 0.0
+        try:
+            self._cgs_ocr_poll_interval = float(
+                config.extra.get("cgs_ocr_poll_interval")
+                if "cgs_ocr_poll_interval" in config.extra
+                else os.getenv("CGS_OCR_POLL_INTERVAL", "0.5")
+            )
+        except (TypeError, ValueError):
+            self._cgs_ocr_poll_interval = 0.5
+        if self._cgs_ocr_poll_interval <= 0:
+            self._cgs_ocr_poll_interval = 0.5
+        self._cgs_context_by_reply_to: Dict[str, Dict[str, Any]] = {}
+        self._cgs_context_by_thread: Dict[str, Dict[str, Any]] = {}
+        self._cgs_poll_seen: Dict[str, float] = {}
+        self._cgs_poll_unmentioned_messages: bool = _as_bool(
+            config.extra.get("cgs_poll_unmentioned_messages")
+            if "cgs_poll_unmentioned_messages" in config.extra
+            else os.getenv("CGS_POLL_UNMENTIONED_MESSAGES", "false")
+        )
+        try:
+            self._cgs_poll_interval = float(
+                config.extra.get("cgs_poll_interval")
+                if "cgs_poll_interval" in config.extra
+                else os.getenv("CGS_POLL_INTERVAL", "5")
+            )
+        except (TypeError, ValueError):
+            self._cgs_poll_interval = 5.0
+        if self._cgs_poll_interval < 1:
+            self._cgs_poll_interval = 1.0
+        try:
+            self._cgs_poll_per_page = int(
+                config.extra.get("cgs_poll_per_page")
+                if "cgs_poll_per_page" in config.extra
+                else os.getenv("CGS_POLL_PER_PAGE", "12")
+            )
+        except (TypeError, ValueError):
+            self._cgs_poll_per_page = 12
+        self._cgs_poll_per_page = max(1, min(self._cgs_poll_per_page, 60))
+        try:
+            self._cgs_poll_channel_limit = int(
+                config.extra.get("cgs_poll_channel_limit")
+                if "cgs_poll_channel_limit" in config.extra
+                else os.getenv("CGS_POLL_CHANNEL_LIMIT", "80")
+            )
+        except (TypeError, ValueError):
+            self._cgs_poll_channel_limit = 80
+        self._cgs_poll_channel_limit = max(1, self._cgs_poll_channel_limit)
 
     # ------------------------------------------------------------------
     # HTTP helpers
@@ -574,6 +680,411 @@ class MattermostAdapter(BasePlatformAdapter):
             infos = data.get("file_infos", [])
             return infos[0]["id"] if infos else None
 
+    async def _cgs_post(self, path: str, payload: Dict[str, Any]) -> Optional[Any]:
+        if not (self._cgs_enabled and self._session and self._cgs_url):
+            return None
+        import aiohttp
+
+        url = f"{self._cgs_url}/{path.lstrip('/')}"
+        try:
+            async with self._session.post(
+                url,
+                headers={"Content-Type": "application/json"},
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                raw = await resp.text()
+                if resp.status >= 400:
+                    logger.warning("CGS POST %s -> HTTP %s: %s", path, resp.status, raw[:500])
+                    return None
+                if not raw.strip():
+                    return {}
+                try:
+                    return json.loads(raw)
+                except json.JSONDecodeError:
+                    return {"raw": raw}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("CGS POST %s failed: %s", path, exc)
+            return None
+
+    def _mattermost_create_at_to_iso(self, create_at: Any) -> str:
+        try:
+            millis = int(create_at or 0)
+        except (TypeError, ValueError):
+            millis = 0
+        if millis > 0:
+            return datetime.fromtimestamp(millis / 1000, tz=timezone.utc).isoformat()
+        return datetime.now(timezone.utc).isoformat()
+
+    def _cgs_is_supported_document(self, filename: str, mime_type: str) -> bool:
+        ext = Path(filename or "").suffix.lower()
+        if ext in {".pdf", ".docx", ".xlsx", ".txt", ".md", ".markdown", ".csv", ".json"}:
+            return True
+        return mime_type in {
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "text/plain",
+            "text/markdown",
+            "text/csv",
+            "application/json",
+        }
+
+    def _cgs_artifact_from_file_info(self, file_info: Dict[str, Any], local_path: str) -> Optional[Dict[str, Any]]:
+        file_id = str(file_info.get("id") or "")
+        filename = str(file_info.get("name") or f"file_{file_id}")
+        mime_type = str(file_info.get("mime_type") or "application/octet-stream")
+        if not file_id or not local_path:
+            return None
+        if mime_type.startswith("image/"):
+            artifact_type = "image"
+            status_fields = {"ocr_status": "pending"}
+        elif self._cgs_is_supported_document(filename, mime_type):
+            artifact_type = "document"
+            status_fields = {"extraction_status": "pending"}
+        else:
+            return None
+        return {
+            "artifact_id": file_id,
+            "artifact_type": artifact_type,
+            "source_post_id": "",
+            "filename": filename,
+            "mime_type": mime_type,
+            "content_ref": {
+                "type": "local_file",
+                "uri": local_path,
+                "metadata": {
+                    "mattermost_file_id": file_id,
+                    "downloaded_by": "mattermost_adapter",
+                },
+            },
+            "sensitivity": "normal",
+            **status_fields,
+        }
+
+    async def _cgs_collect_file_infos(self, file_ids: List[str]) -> List[Dict[str, Any]]:
+        if not file_ids:
+            return []
+        import aiohttp
+        from gateway.platforms.base import cache_document_from_bytes, cache_image_from_bytes
+
+        artifacts: List[Dict[str, Any]] = []
+        for fid in file_ids:
+            try:
+                file_info = await self._api_get(f"files/{fid}/info")
+                if not file_info:
+                    continue
+                filename = str(file_info.get("name") or f"file_{fid}")
+                ext = Path(filename).suffix or ""
+                mime_type = str(file_info.get("mime_type") or "application/octet-stream")
+                if not (mime_type.startswith("image/") or self._cgs_is_supported_document(filename, mime_type)):
+                    continue
+                dl_url = f"{self._base_url}/api/v4/files/{fid}"
+                async with self._session.get(
+                    dl_url,
+                    headers={"Authorization": f"Bearer {self._token}"},
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as resp:
+                    if resp.status >= 400:
+                        logger.warning("CGS: failed to download file %s: HTTP %s", fid, resp.status)
+                        continue
+                    file_data = await resp.read()
+                if mime_type.startswith("image/"):
+                    local_path = cache_image_from_bytes(file_data, ext or ".png")
+                else:
+                    local_path = cache_document_from_bytes(file_data, filename)
+                artifact = self._cgs_artifact_from_file_info(file_info, local_path)
+                if artifact:
+                    artifacts.append(artifact)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("CGS: error preparing artifact %s: %s", fid, exc)
+        return artifacts
+
+    async def _cgs_signal_message(
+        self,
+        *,
+        post: Dict[str, Any],
+        team_id: str,
+        message_text: str,
+        sender_id: str,
+        sender_name: str,
+        should_sync: bool,
+    ) -> None:
+        if not (self._cgs_enabled and should_sync):
+            return
+        post_id = str(post.get("id") or "")
+        channel_id = str(post.get("channel_id") or "")
+        root_id = str(post.get("root_id") or post_id)
+        artifacts = await self._cgs_collect_file_infos(list(post.get("file_ids") or []))
+        for artifact in artifacts:
+            artifact["source_post_id"] = post_id
+        payload = {
+            "post_id": post_id,
+            "team_id": team_id,
+            "channel_id": channel_id,
+            "root_id": root_id,
+            "thread_id": root_id,
+            "user_id": sender_id,
+            "username": sender_name,
+            "text": message_text or "",
+            "created_at": self._mattermost_create_at_to_iso(post.get("create_at")),
+            "attachments": artifacts,
+            "sensitivity": "normal",
+            "metadata": {
+                "source": "mattermost",
+                "bot_id": self._bot_user_id or self._configured_bot_id,
+                "bot_username": self._bot_username or self._account_name,
+                "sync_unmentioned": self._cgs_sync_unmentioned_messages,
+            },
+        }
+        result = await self._cgs_post("/v1/signals/im.message_arrived", payload)
+        if result is not None:
+            logger.info(
+                "CGS: synced Mattermost post=%s channel=%s artifacts=%s accepted=%s",
+                post_id,
+                channel_id,
+                len(artifacts),
+                result.get("accepted") if isinstance(result, dict) else None,
+            )
+
+    async def _cgs_signal_message_once(self, **kwargs: Any) -> None:
+        post = kwargs.get("post") or {}
+        post_id = str(post.get("id") or "")
+        if not (self._cgs_enabled and kwargs.get("should_sync") and post_id):
+            return
+        if not await _claim_cgs_signal(post_id):
+            return
+        await self._cgs_signal_message(**kwargs)
+
+    def _cgs_poll_account_allowed(self) -> bool:
+        configured = (
+            os.getenv("CGS_POLL_BOT_USERNAME", "")
+            or os.getenv("CGS_POLL_ACCOUNT", "")
+        ).strip().lstrip("@")
+        if not configured:
+            return True
+        return configured in {
+            str(self._bot_username or "").strip().lstrip("@"),
+            str(self._account_name or "").strip().lstrip("@"),
+            str(self._bot_user_id or "").strip(),
+        }
+
+    async def _cgs_username_for_user(self, user_id: str) -> str:
+        if not user_id:
+            return ""
+        user = await self._api_get(f"users/{user_id}")
+        if isinstance(user, dict):
+            return str(user.get("username") or user.get("nickname") or user_id)
+        return user_id
+
+    async def _cgs_poll_unmentioned_loop(self) -> None:
+        logger.info(
+            "CGS: starting Mattermost poll sync bot=@%s interval=%.1fs per_page=%d channel_limit=%d",
+            self._bot_username or self._account_name,
+            self._cgs_poll_interval,
+            self._cgs_poll_per_page,
+            self._cgs_poll_channel_limit,
+        )
+        while not self._closing:
+            try:
+                await self._cgs_poll_unmentioned_once()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("CGS: Mattermost poll sync failed: %s", exc)
+            await asyncio.sleep(self._cgs_poll_interval)
+
+    async def _cgs_poll_unmentioned_once(self) -> None:
+        if not (self._cgs_enabled and self._cgs_poll_unmentioned_messages and self._session):
+            return
+        channels = await self._api_get("users/me/channels")
+        if not isinstance(channels, list):
+            return
+        channels = channels[: self._cgs_poll_channel_limit]
+        for channel in channels:
+            if not isinstance(channel, dict):
+                continue
+            channel_id = str(channel.get("id") or "")
+            if not channel_id:
+                continue
+            posts_payload = await self._api_get(
+                f"channels/{channel_id}/posts?page=0&per_page={self._cgs_poll_per_page}"
+            )
+            posts_by_id = posts_payload.get("posts") if isinstance(posts_payload, dict) else {}
+            order = posts_payload.get("order") if isinstance(posts_payload, dict) else []
+            if not isinstance(posts_by_id, dict) or not isinstance(order, list):
+                continue
+            for post_id in reversed([str(pid) for pid in order if str(pid) in posts_by_id]):
+                if post_id in self._cgs_poll_seen:
+                    continue
+                post = posts_by_id.get(post_id)
+                if not isinstance(post, dict):
+                    continue
+                self._cgs_poll_seen[post_id] = asyncio.get_running_loop().time()
+                if len(self._cgs_poll_seen) > 2000:
+                    cutoff = asyncio.get_running_loop().time() - 3600
+                    self._cgs_poll_seen = {
+                        pid: seen_at
+                        for pid, seen_at in self._cgs_poll_seen.items()
+                        if seen_at >= cutoff
+                    }
+                if post.get("user_id") == self._bot_user_id or post.get("type"):
+                    continue
+                sender_id = str(post.get("user_id") or "")
+                sender_name = await self._cgs_username_for_user(sender_id)
+                await self._cgs_signal_message_once(
+                    post=post,
+                    team_id=str(channel.get("team_id") or ""),
+                    message_text=str(post.get("message") or ""),
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    should_sync=True,
+                )
+
+    async def _cgs_context_package(
+        self,
+        *,
+        post: Dict[str, Any],
+        team_id: str,
+        channel_id: str,
+        thread_id: str,
+        sender_id: str,
+        message_text: str,
+    ) -> Optional[Dict[str, Any]]:
+        if not self._cgs_enabled:
+            return None
+        payload = {
+            "team_id": team_id,
+            "channel_id": channel_id,
+            "root_id": thread_id,
+            "thread_id": thread_id,
+            "trigger_post_id": str(post.get("id") or ""),
+            "requester_user_id": sender_id,
+            "agent_id": self._bot_user_id or self._configured_bot_id or self._bot_username or self._account_name,
+            "agent_role": self._account_name or self._bot_username,
+            "language": "zh-CN",
+            "prompt": message_text or "",
+            "topic": message_text or "",
+            "token_budget": 8000,
+            "channel_context_limit": 24,
+        }
+        result = await self._cgs_post("/v1/context/package", payload)
+        return result if isinstance(result, dict) and result.get("package_id") else None
+
+    def _cgs_pending_ocr_artifacts(self, package: Dict[str, Any]) -> List[Dict[str, Any]]:
+        pending: List[Dict[str, Any]] = []
+        for artifact in package.get("artifacts") or []:
+            if not isinstance(artifact, dict):
+                continue
+            if artifact.get("artifact_type") == "image" and artifact.get("ocr_status") in {"pending", "queued", "running"}:
+                pending.append(artifact)
+            if artifact.get("artifact_type") == "document" and artifact.get("extraction_status") in {"pending", "queued", "running"}:
+                pending.append(artifact)
+        return pending
+
+    def _cgs_package_has_pending_ocr(self, package: Dict[str, Any]) -> bool:
+        return bool(self._cgs_pending_ocr_artifacts(package))
+
+    async def _cgs_context_package_with_ocr_wait(
+        self,
+        *,
+        post: Dict[str, Any],
+        team_id: str,
+        channel_id: str,
+        thread_id: str,
+        sender_id: str,
+        message_text: str,
+    ) -> Optional[Dict[str, Any]]:
+        package = await self._cgs_context_package(
+            post=post,
+            team_id=team_id,
+            channel_id=channel_id,
+            thread_id=thread_id,
+            sender_id=sender_id,
+            message_text=message_text,
+        )
+        if not package or self._cgs_ocr_wait_seconds <= 0:
+            return package
+        deadline = asyncio.get_running_loop().time() + self._cgs_ocr_wait_seconds
+        while package and self._cgs_package_has_pending_ocr(package) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(self._cgs_ocr_poll_interval)
+            refreshed = await self._cgs_context_package(
+                post=post,
+                team_id=team_id,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                sender_id=sender_id,
+                message_text=message_text,
+            )
+            if isinstance(refreshed, dict):
+                package = refreshed
+        return package
+
+    async def _cgs_govern_reply(
+        self,
+        *,
+        reply_text: str,
+        context_package: Optional[Dict[str, Any]],
+    ) -> tuple[bool, str]:
+        if not (self._cgs_enabled and context_package):
+            return True, reply_text
+        result = await self._cgs_post(
+            "/v1/reply/govern",
+            {"reply_text": reply_text, "context_package": context_package},
+        )
+        if not isinstance(result, dict):
+            return True, reply_text
+        approved = bool(result.get("approved", True))
+        governed_text = str(result.get("reply_text") or reply_text)
+        return approved, governed_text
+
+    def _format_cgs_context_for_prompt(self, package: Optional[Dict[str, Any]]) -> str:
+        if not package:
+            return ""
+        lines = [
+            "[CGS_CONTEXT_PACKAGE]",
+            f"package_id: {package.get('package_id')}",
+            "Use this governed Mattermost context before answering. Prefer recognized artifact text over guessing.",
+        ]
+        thread = package.get("thread_context") or {}
+        root_post = thread.get("root_post") if isinstance(thread, dict) else None
+        if isinstance(root_post, dict) and root_post.get("text"):
+            lines.append(f"root_post: {root_post.get('username') or root_post.get('user_id')}: {root_post.get('text')}")
+        replies = thread.get("replies") if isinstance(thread, dict) else []
+        if replies:
+            lines.append("thread_replies:")
+            for item in replies[-12:]:
+                if isinstance(item, dict) and item.get("text"):
+                    lines.append(f"- {item.get('username') or item.get('user_id')}: {item.get('text')}")
+        artifacts = package.get("artifacts") or []
+        if artifacts:
+            lines.append("artifacts:")
+            for artifact in artifacts:
+                if not isinstance(artifact, dict):
+                    continue
+                status = artifact.get("ocr_status") or artifact.get("extraction_status") or ""
+                text = artifact.get("extracted_text") or artifact.get("text") or artifact.get("visual_summary") or ""
+                if text:
+                    text = str(text)
+                    if len(text) > 6000:
+                        text = text[:6000] + "...[truncated]"
+                lines.append(
+                    f"- {artifact.get('filename') or artifact.get('artifact_id')} "
+                    f"type={artifact.get('artifact_type')} status={status}\n{text}"
+                )
+        channel = package.get("channel_context") or {}
+        retrieved = channel.get("retrieved_items") if isinstance(channel, dict) else []
+        if retrieved:
+            lines.append("channel_retrieved_items:")
+            for item in retrieved[:8]:
+                if isinstance(item, dict) and item.get("text"):
+                    lines.append(f"- {item.get('username') or item.get('user_id')}: {item.get('text')}")
+        hints = package.get("evaluation_hints") or {}
+        if isinstance(hints, dict) and hints.get("required_facts"):
+            lines.append(f"required_facts: {json.dumps(hints.get('required_facts'), ensure_ascii=False)}")
+        lines.append("[/CGS_CONTEXT_PACKAGE]")
+        return "\n".join(lines)
+
     # ------------------------------------------------------------------
     # Required overrides
     # ------------------------------------------------------------------
@@ -615,6 +1126,13 @@ class MattermostAdapter(BasePlatformAdapter):
 
         # Start WebSocket in background.
         self._ws_task = asyncio.create_task(self._ws_loop())
+        if (
+            self._cgs_enabled
+            and self._cgs_poll_unmentioned_messages
+            and self._cgs_sync_unmentioned_messages
+            and self._cgs_poll_account_allowed()
+        ):
+            self._cgs_poll_task = asyncio.create_task(self._cgs_poll_unmentioned_loop())
         self._mark_connected()
         return True
 
@@ -631,6 +1149,13 @@ class MattermostAdapter(BasePlatformAdapter):
 
         if self._reconnect_task and not self._reconnect_task.done():
             self._reconnect_task.cancel()
+
+        if self._cgs_poll_task and not self._cgs_poll_task.done():
+            self._cgs_poll_task.cancel()
+            try:
+                await self._cgs_poll_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
         if self._ws:
             await self._ws.close()
@@ -651,6 +1176,26 @@ class MattermostAdapter(BasePlatformAdapter):
         """Send a message (or multiple chunks) to a channel."""
         if not content:
             return SendResult(success=True)
+
+        context_package = None
+        if isinstance(metadata, dict):
+            context_package = metadata.get("context_package")
+            reply_key = str(reply_to or metadata.get("thread_id") or "")
+            if context_package is None and reply_key:
+                context_package = self._cgs_context_by_reply_to.get(reply_key) or self._cgs_context_by_thread.get(reply_key)
+        approved, governed_content = await self._cgs_govern_reply(
+            reply_text=content,
+            context_package=context_package if isinstance(context_package, dict) else None,
+        )
+        if not approved:
+            logger.warning(
+                "CGS: reply governance rejected bot=@%s channel=%s reply_to=%s",
+                self._bot_username or self._account_name,
+                chat_id,
+                reply_to,
+            )
+            return SendResult(success=False, error="CGS reply governance rejected response")
+        content = governed_content
 
         formatted = self.format_message(content)
         allow_smart_office_cards = bool(
@@ -1223,6 +1768,20 @@ class MattermostAdapter(BasePlatformAdapter):
             route_decision.triggered
             and route_decision.trigger_kind == "no_mention_intent"
             and not sender_is_bot
+        )
+        team_id = str(data.get("team_id") or data.get("team") or "")
+        await self._cgs_signal_message_once(
+            post=post,
+            team_id=team_id,
+            message_text=message_text,
+            sender_id=sender_id,
+            sender_name=sender_name,
+            should_sync=(
+                self._cgs_sync_unmentioned_messages
+                or has_mention
+                or channel_type_raw == "D"
+                or bool(route_decision.triggered)
+            ),
         )
         if (
             auto_triggered_by_intent
@@ -2001,8 +2560,9 @@ class MattermostAdapter(BasePlatformAdapter):
                         from gateway.platforms.base import cache_image_from_bytes, cache_document_from_bytes
                         if mime.startswith("image/"):
                             local_path = cache_image_from_bytes(file_data, ext or ".png")
-                            media_urls.append(local_path)
-                            media_types.append(mime)
+                            if not (self._cgs_enabled and self._cgs_owns_image_recognition):
+                                media_urls.append(local_path)
+                                media_types.append(mime)
                         elif mime.startswith("audio/"):
                             from gateway.platforms.base import cache_audio_from_bytes
                             local_path = cache_audio_from_bytes(file_data, ext or ".ogg")
@@ -2010,8 +2570,13 @@ class MattermostAdapter(BasePlatformAdapter):
                             media_types.append(mime)
                         else:
                             local_path = cache_document_from_bytes(file_data, fname)
-                            media_urls.append(local_path)
-                            media_types.append(mime)
+                            if not (
+                                self._cgs_enabled
+                                and self._cgs_owns_document_extraction
+                                and self._cgs_is_supported_document(fname, mime)
+                            ):
+                                media_urls.append(local_path)
+                                media_types.append(mime)
                     else:
                         logger.warning("Mattermost: failed to download file %s: HTTP %s", fid, resp.status)
             except Exception as exc:
@@ -2035,10 +2600,27 @@ class MattermostAdapter(BasePlatformAdapter):
             bot_id=self._bot_user_id,
         )
 
-        event_metadata = None
+        cgs_context_package = await self._cgs_context_package_with_ocr_wait(
+            post=post,
+            team_id=team_id,
+            channel_id=channel_id,
+            thread_id=thread_id or post_id,
+            sender_id=sender_id,
+            message_text=message_text,
+        )
+        agent_message_text = message_text
+        cgs_context_text = self._format_cgs_context_for_prompt(cgs_context_package)
+        if cgs_context_text:
+            agent_message_text = f"{cgs_context_text}\n\nUser message:\n{message_text}"
+            self._cgs_context_by_reply_to[post_id] = cgs_context_package
+            self._cgs_context_by_thread[thread_id or post_id] = cgs_context_package
+
+        event_metadata: Optional[Dict[str, Any]] = {}
+        if cgs_context_package:
+            event_metadata["context_package"] = cgs_context_package
         if task_id:
             reply_thread_id = post.get("root_id") or post_id
-            event_metadata = {
+            event_metadata.update({
                 "agent_task_id": task_id,
                 "route_decision": {
                     "trigger_kind": route_decision.trigger_kind,
@@ -2049,12 +2631,14 @@ class MattermostAdapter(BasePlatformAdapter):
                     "visible_mode": route_decision.visible_mode,
                     "reason": route_decision.reason,
                 },
-            }
+            })
             if reply_thread_id:
                 event_metadata["thread_id"] = str(reply_thread_id)
+        if not event_metadata:
+            event_metadata = None
 
         msg_event = MessageEvent(
-            text=message_text,
+            text=agent_message_text,
             message_type=msg_type,
             source=source,
             raw_message=post,
